@@ -906,7 +906,7 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Possess Nearest NPC", "Morphs you into the model of the closest living NPC within 35m", ActionId::CharSwapPossessNearest, "Possess")));
         v.push_back(markNew(makeAct("Clone Yourself", "Spawns a copy of your current character model beside you", ActionId::CharSwapCloneSelf, "Clone")));
         v.push_back(markNew(makeTog("Auto-Scan Voicelines on Swap", "Automatically scans which voicelines work right after every swap", &s.charSwapAutoScanVoices)));
-        v.push_back(markNew(makeAct("Scan Player Voicelines (116)", "Paced crash-safe scan of all 116 ambient speech lines on your current character", ActionId::CharSwapScanPlayerVoices, "Scan")));
+        v.push_back(markNew(makeAct("Scan Player Voicelines", "Paced crash-safe scan of all ambient speech lines on your current character", ActionId::CharSwapScanPlayerVoices, "Scan")));
         v.push_back(markNew(makeInf("Voice Scan Status", "Live progress / result of the player voice scanner", [](const HudSnapshot& h) {
             return std::string(h.playerVoiceScanStatus[0] ? h.playerVoiceScanStatus : "Not scanned");
         })));
@@ -1781,7 +1781,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Scanner: Vehicle APB Report", "AUDIO::PLAY_POLICE_SCANNER_VEHICLE_REPORT", ActionId::ScannerVehicleApb, "Send"));
         v.push_back(makeAct("Scanner: Coord Dispatch", "AUDIO::PLAY_POLICE_SCANNER_COORD_REPORT", ActionId::ScannerCoordDispatch, "Send"));
         v.push_back(makeAct("Scanner: Dispatch Chirp", "AUDIO::PLAY_SCANNER_DISPATCH_CHIRP", ActionId::ScannerDispatchChirp, "Chirp"));
-        v.push_back(makeCyc("Ambient Voice Line (116 Lines)", "Full Leonida protagonist & NPC speech context bank (spam-clickable)", &s.ambientSpeechIdx, speechLabels));
+        v.push_back(makeCyc("Ambient Voice Line (Expanded Bank)", "Expanded Leonida protagonist & NPC speech context bank (spam-clickable)", &s.ambientSpeechIdx, speechLabels));
         v.push_back(makeAct("Speak Ambient Line Now", "AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE on player", ActionId::SpeakAmbientLine, "Speak"));
         v.push_back(makeAct("Stop Active Speech", "AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH", ActionId::StopActiveSpeech, "Stop"));
         v.push_back(makeTog("Persistent Car Conversations", "AUDIO::SET_VEHICLE_CONVERSATIONS_PERSIST", &s.persistentCarConv));
@@ -1955,7 +1955,7 @@ void buildMenuTreeLocked() {
         { "CLOCK & CALENDAR",                     "Clock & Calendar",               "Time presets, freeze clock, system sync & seasons",         NOD_ICON_STAR },
         { "WEATHER & OCEAN (25 PRESETS)",         "Weather & Ocean (25 Presets)",   "25 Leonida weathers, Zeus aura, rain, wind & calm ocean",   NOD_ICON_WEATHER },
         { "RADIO STUDIO (26 STATIONS)",           "Radio Studio & Music Cues",      "26 stations, 15 dynamic music cues, mobile radio & skip",   NOD_ICON_RADIO },
-        { "SCANNER, SPEECH & HORNS",              "Scanner, Speech & Horns",        "Police scanner APBs, 116 voice lines, chirp & horns",       NOD_ICON_BOLT },
+        { "SCANNER, SPEECH & HORNS",              "Scanner, Speech & Horns",        "Police scanner APBs, expanded voice lines, chirp & horns",  NOD_ICON_BOLT },
         { "NOW PLAYING",                          "Now Playing",                    "Live tuned station, track progress & playback status",   NOD_ICON_STAR },
         { "SHADES UI & APPEARANCE",               "Shades UI & Appearance",         "6 themes, 3 layouts, banners, shimmer & spring motion",  NOD_ICON_STAR },
         { "INPUT, HUD & CONFIG",                  "Input, HUD & Config",            "Mini-HUD, radar, compass, inspector, keys & INI save",   NOD_ICON_SETTINGS },

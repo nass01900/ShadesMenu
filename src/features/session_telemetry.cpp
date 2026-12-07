@@ -1,4 +1,5 @@
 #include "features/session_telemetry.h"
+#include "engine/rage_engine.h"
 #include "engine/sig_scan.h"
 #include "engine/world_pools.h"
 #include "natives.h"
@@ -330,6 +331,7 @@ static void writeBugMark(const ShadesState& s, Ped playerPed, Vehicle veh, bool 
         int pedN = E::pools::scanRawEntitiesNear(0, pPos.x, pPos.y, pPos.z, camPos.x, camPos.y, camPos.z, 120.0f, s_rawBuf, 512);
         std::sort(s_rawBuf, s_rawBuf + pedN, [](const E::pools::RawEntityInfo& a, const E::pools::RawEntityInfo& b) { return a.dist < b.dist; });
         int pOut = 0;
+        int spProbed = 0;
         for (int i = 0; i < pedN && pOut < 28; ++i) {
             const auto& r = s_rawBuf[i];
             if (r.dist < 0.09f && r.modelHash64 == pModel) continue; // skip self
@@ -338,6 +340,18 @@ static void writeBugMark(const ShadesState& s, Ped playerPed, Vehicle veh, bool 
                 resolveQuickName(1, r.modelHash64), static_cast<unsigned long long>(r.modelHash64),
                 std::sqrt(r.dist), r.x, r.y, r.z);
             writeLine("BUG_MARK_PED", pbuf, false);
+            if (spProbed < 2 && r.ptr >= 0x10000ULL) {
+                E::rage::PedSpeechProbe sp{};
+                if (E::rage::probePedSpeechEntity(reinterpret_cast<void*>(r.ptr), sp)) {
+                    char sbuf[320]{};
+                    E::rage::formatPedSpeechProbe(sp, sbuf, sizeof(sbuf));
+                    char line[380]{};
+                    std::snprintf(line, sizeof(line), "model=0x%016llX %s",
+                        static_cast<unsigned long long>(r.modelHash64), sbuf);
+                    writeLine("BUG_MARK_SPEECH", line, false);
+                    ++spProbed;
+                }
+            }
             ++pOut;
         }
 

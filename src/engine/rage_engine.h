@@ -274,4 +274,16 @@ bool vehDisableTracker(void* veh);
 bool vehAddModItem(ShviGuid vehGuid, uint32_t itemHash);
 bool vehRemoveModItem(ShviGuid vehGuid, uint32_t itemHash);
 
+// ============================================================================
+// Safe Read-Only Ped Speech Entity Introspection (audSpeechAudioEntity)
+// ============================================================================
+struct PedSpeechProbe {
+    uintptr_t speechEntAddr = 0;
+    uint32_t  vtableRva     = 0;
+    uint32_t  dwords[96]{}; // 0x000..0x17C raw snapshot (read-only SEH copy)
+    bool      valid         = false;
+};
+bool probePedSpeechEntity(void* ped, PedSpeechProbe& out);
+void formatPedSpeechProbe(const PedSpeechProbe& p, char* outBuf, size_t outCap);
+
 } // namespace shades::engine::rage

@@ -2145,7 +2145,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             E::ScriptCtxGuard ctx;
             if (ctx.active()) {
                 int missesThisTick = 0;
-                while (g_voiceScan.curIdx < kSpCnt && missesThisTick < 4) {
+                while (g_voiceScan.curIdx < kSpCnt && missesThisTick < 8) {
                     int i = g_voiceScan.curIdx++;
                     N::AUDIO::AmbientSpeechParams params{};
                     params.speechNameHash = joaat(data::kAmbientSpeechLines[i].value);
@@ -2156,6 +2156,22 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     params.field40 = 0x102;
                     bool ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
                     if (ok) {
+                        if (g_voiceScan.found.empty()) {
+                            // Read-only SEH snapshot right while a verified speech line is active on this ped!
+                            if (void* pPtr = E::rage::resolveEntityPtr(target->ent)) {
+                                E::rage::PedSpeechProbe sp{};
+                                if (E::rage::probePedSpeechEntity(pPtr, sp)) {
+                                    char pBuf[320]{};
+                                    E::rage::formatPedSpeechProbe(sp, pBuf, sizeof(pBuf));
+                                    char logBuf[420]{};
+                                    std::snprintf(logBuf, sizeof(logBuf),
+                                        "[ShadesMenu] SpeechProbe (active hit=0x%08X '%s' on '%s'): %s",
+                                        params.speechNameHash, data::kAmbientSpeechLines[i].value,
+                                        g_voiceScan.label.c_str(), pBuf);
+                                    shviLog(logBuf);
+                                }
+                            }
+                        }
                         g_voiceScan.found.push_back(i);
                         N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(ped, 0);
                         g_voiceScan.drainTicks = 4; // Wait 4 ticks (~65ms) so audio thread frees wave slot cleanly!
@@ -3336,7 +3352,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 E::ScriptCtxGuard ctx;
                 if (ctx.active()) N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(Ped(sel->ent), 0);
             }
-            pushToast("Scanning 116 voice lines on " + sel->label + "...");
+            constexpr int kSpCnt = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
+            pushToast("Scanning " + std::to_string(kSpCnt) + " voice lines on " + sel->label + "...");
             return true;
         }
 
@@ -3348,15 +3365,16 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             if (sel->kind == 2) {
                 // Play native GTA VI animal vocalization via DirectRAGE speech entity!
-                static constexpr const char* kAniVocNames[] = {
-                    "ANIMAL_VOCAL_IDLE", "ANIMAL_VOCAL_ALERT", "ANIMAL_VOCAL_AGGRESSIVE",
-                    "ANIMAL_VOCAL_ATTACK", "ANIMAL_VOCAL_PAIN", "ANIMAL_VOCAL_SCARED", "ANIMAL_VOCAL_CALL"
+                static constexpr uint32_t kAniVocHashes[13] = {
+                    0xD34E35C6u, 0xA8DC20C1u, 0x530EB520u, 0xDD01E784u, 0xC2A65A23u,
+                    0x6273D2EDu, 0xE91F183Cu, 0xB695B5B5u, 0xD8AC1E3Au, 0xD1956683u,
+                    0x891F66F7u, 0x71C21326u, 0x61F50DC0u
                 };
                 static int s_aniVocIdx = 0;
-                const char* vName = kAniVocNames[(s_aniVocIdx++) % 7];
+                int vi = (s_aniVocIdx++) % 13;
                 void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
-                bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, E::joaat(vName));
-                pushToast(okV ? (sel->label + " vocalized (" + vName + ")") : (sel->label + " vocalized"));
+                bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
+                pushToast(sel->label + (okV ? " vocal: " : " vocalized: ") + wardrobe_morphs::animalVocalLabels()[vi]);
                 return true;
             }
             if (g_voiceScan.active) {
@@ -3371,32 +3389,47 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             int bankIdx = resolveActorSpeechBankIdx(sel->hash32, s.sceneActorSpeechIdx, &validCnt);
             const auto& sp = data::kAmbientSpeechLines[bankIdx];
             const int styleIdx = std::clamp(s.sceneActorSpeechVar, 0, 6);
+            const int takeReq  = std::clamp(s.sceneActorSpeechTake, 0, 20);
             Ped ped(sel->ent);
             bool ok = false;
+            bool fellBackToAuto = false;
             {
                 E::ScriptCtxGuard ctx;
                 if (ctx.active()) {
                     N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(ped, 0);
                     N::AUDIO::AmbientSpeechParams params{};
                     params.speechNameHash = joaat(sp.value);
-                    params.variation = 0; // Safe auto-take (never indexes past ped's variation array!)
+                    params.variation = takeReq; // 0 = Auto, 1..20 = specific variation take
                     params.speechParamsHash = joaat(kSpeechStyleParams[styleIdx]);
                     params.priority = 1;
                     params.flags[4] = 2;
                     params.field40 = 0x102;
                     ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                    if (!ok && takeReq > 0) {
+                        // Safe fallback to Auto take if this ped has fewer variations than takeReq
+                        params.variation = 0;
+                        ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                        if (ok) fellBackToAuto = true;
+                    }
                     if (!ok && styleIdx != 0) {
+                        params.variation = 0;
                         params.speechParamsHash = joaat("SPEECH_PARAMS_FORCE");
                         ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                        if (ok && takeReq > 0) fellBackToAuto = true;
                     }
                     if (!ok) {
+                        params.variation = 0;
                         params.speechParamsHash = 0u;
                         ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                        if (ok && takeReq > 0) fellBackToAuto = true;
                     }
                 }
             }
             if (ok) {
-                pushToast(sel->label + " spoke: " + sp.label + " (" + kSpeechStyleNames[styleIdx] + ")");
+                std::string takeTag = (takeReq == 0 || fellBackToAuto)
+                    ? (fellBackToAuto ? " [Auto fallback]" : " [Auto]")
+                    : (" [Take #" + std::to_string(takeReq) + "]");
+                pushToast(sel->label + ": " + sp.label + takeTag);
             } else {
                 pushToast(std::string("'") + sp.label + "' not in " + sel->label + "'s voice — press SCAN VOICE!");
             }

@@ -2828,7 +2828,7 @@ void tickFeatures() {
                     s.bodyMuscleSave = keep.bodyMuscleSave; s.bodyWeightSave = keep.bodyWeightSave; s.strengthStatSave = keep.strengthStatSave;
                     s.bodyHealthStatSave = keep.bodyHealthStatSave; s.bodyStaminaStatSave = keep.bodyStaminaStatSave;
                     s.relLevelSave = keep.relLevelSave; s.relScoreSave = keep.relScoreSave;
-                    s.bodyAutoLockSave = keep.bodyAutoLockSave; s.bodyStatsLoadedFromIni = keep.bodyStatsLoadedFromIni;
+                    s.bodyAutoLockSave = false; s.bodyStatsLoadedFromIni = keep.bodyStatsLoadedFromIni;
                     s.savedSlots = keep.savedSlots;
                 }
                 g_syncPanicReset = true;
@@ -5182,10 +5182,16 @@ void tickFeatures() {
             }
         }
 
-        // Periodic Auto-Lock re-assertion every ~1.5s so GTA VI story scripts don't revert stats or relationship!
+        // Periodic Auto-Lock re-assertion every ~1.5s — ONLY re-apply body stats if drifted;
+        // NEVER re-call SET_RELATIONSHIP_* in the loop (that spams GTA VI's Lucia/Jason meter HUD)!
         if (s.bodyAutoLockSave && isProtagonistPed(player) && ++g_bodyRelLockTick >= 90) {
             g_bodyRelLockTick = 0;
-            applyBodyAndRelationshipNow(player, s, true, true, false);
+            bool drifted = (N::PED::GET_ATTRIBUTE_RANK(player, 29) != std::clamp(s.bodyMuscleSave, 0, 100)) ||
+                           (N::PED::GET_ATTRIBUTE_RANK(player, 14) != std::clamp(s.bodyWeightSave, 0, 100)) ||
+                           (N::PED::GET_ATTRIBUTE_RANK(player, 19) != std::clamp(s.strengthStatSave, 0, 100));
+            if (drifted) {
+                applyBodyAndRelationshipNow(player, s, true, false, false);
+            }
         }
 
         if (++g_bodyReadoutTick >= 30) {
@@ -5381,7 +5387,7 @@ void tickFeatures() {
             fresh.bodyStaminaStatSave = g_state.bodyStaminaStatSave;
             fresh.relLevelSave = g_state.relLevelSave;
             fresh.relScoreSave = g_state.relScoreSave;
-            fresh.bodyAutoLockSave = g_state.bodyAutoLockSave;
+            fresh.bodyAutoLockSave = false;
             fresh.bodyStatsLoadedFromIni = g_state.bodyStatsLoadedFromIni;
             fresh.savedSlots = g_state.savedSlots;
             g_state = fresh;

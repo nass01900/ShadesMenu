@@ -157,8 +157,9 @@ static void startPlayerVoiceScan(Ped playerPed) {
             N::AUDIO::STOP_PED_SPEAKING(playerPed, false);
         }
     }
-    std::snprintf(g_pVoiceStatus, sizeof(g_pVoiceStatus), "Scanning 0 / 116...");
-    pushToast("Scanning 116 GTA VI voicelines on your current character...");
+    constexpr int kSpCnt = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
+    std::snprintf(g_pVoiceStatus, sizeof(g_pVoiceStatus), "Scanning 0 / %d...", kSpCnt);
+    pushToast("Scanning " + std::to_string(kSpCnt) + " GTA VI voicelines on your current character...");
 }
 
 static SwapJob g_swap;

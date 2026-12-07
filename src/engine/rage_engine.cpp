@@ -513,6 +513,24 @@ static bool sehPlayAnimalVocal(uintptr_t getSpeech, uintptr_t getCompHash, uintp
     }
 }
 
+static bool sehProbeSpeechEnt(uintptr_t getSpeech, uint32_t pedEntId, uintptr_t modBase, size_t modSize, PedSpeechProbe* out) {
+    if (!getSpeech || !pedEntId || !out) return false;
+    __try {
+        void* speechEnt = reinterpret_cast<void*(*)(uint32_t)>(getSpeech)(pedEntId);
+        if (!isValidPtr(speechEnt)) return false;
+        out->speechEntAddr = reinterpret_cast<uintptr_t>(speechEnt);
+        uintptr_t vt = *reinterpret_cast<const uintptr_t*>(speechEnt);
+        if (modBase && vt >= modBase && vt < modBase + modSize) {
+            out->vtableRva = static_cast<uint32_t>(vt - modBase);
+        }
+        std::memcpy(out->dwords, speechEnt, sizeof(out->dwords));
+        out->valid = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static bool sehGetModelId(uintptr_t addr, uint64_t hash64, uint32_t* outId) {
     if (!addr || !outId) return false;
     __try {
@@ -1318,6 +1336,37 @@ bool playAnimalVocalization(void* ped, uint32_t vocalHash, uint32_t ctxHash) {
         fnAddr(rva::kGetComponentByHash),
         fnAddr(rva::kPlayAnimalVocalization),
         getEntityId(ped), vocalHash, ctxHash);
+}
+
+bool probePedSpeechEntity(void* ped, PedSpeechProbe& out) {
+    out = PedSpeechProbe{};
+    if (!ensureInit() || !ped) return false;
+    return sehProbeSpeechEnt(
+        fnAddr(rva::kGetPedSpeechEntDirect),
+        getEntityId(ped),
+        g_rage.base, g_rage.size, &out);
+}
+
+void formatPedSpeechProbe(const PedSpeechProbe& p, char* outBuf, size_t outCap) {
+    if (!outBuf || outCap == 0) return;
+    if (!p.valid) {
+        std::snprintf(outBuf, outCap, "speechEnt=null");
+        return;
+    }
+    int pos = std::snprintf(outBuf, outCap, "ent=0x%llX vt=+0x%X",
+        static_cast<unsigned long long>(p.speechEntAddr), p.vtableRva);
+    // Emit non-trivial 32-bit hash-like fields (skip vtable at 0x00..0x04 and obvious small ints/zeroes)
+    int emitted = 0;
+    for (int i = 2; i < 96 && emitted < 14 && pos > 0 && static_cast<size_t>(pos + 24) < outCap; ++i) {
+        uint32_t v = p.dwords[i];
+        if (v < 0x10000u || v == 0xFFFFFFFFu || v == 0x3F800000u || v == 0xBF800000u) continue;
+        // Skip upper half of canonical user-mode 64-bit pointer (0x00000001..0x00007FFF) when paired with aligned low dword
+        if ((i & 1) == 1 && v <= 0x00007FFFu) continue;
+        int n = std::snprintf(outBuf + pos, outCap - static_cast<size_t>(pos), " +0x%X=0x%08X", i * 4, v);
+        if (n <= 0) break;
+        pos += n;
+        ++emitted;
+    }
 }
 
 // ---- Direct Ped Spawning ----

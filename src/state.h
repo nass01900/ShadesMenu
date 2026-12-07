@@ -13,7 +13,7 @@
 
 namespace shades {
 
-inline constexpr const char* kShadesVersion = "2.0.0";
+inline constexpr const char* kShadesVersion = "2.0.2";
 
 enum class ActionId : uint32_t {
     None = 0,
@@ -1207,7 +1207,8 @@ struct ShadesState {
     int   sceneActorFactionIdx = 0;    // 0=Neutral, 1=Player Ally, 2=Faction A, 3=Faction B, 4=Police, 5=Hostile
     int   sceneActorRoleIdx = 0;       // 0=Stand Guard, 1=Patrol, 2=Attack Player, 3=A vs B Shootout, 4=Flee, 5=Follow Player, 6=Drive Veh, 7=Dance/Emote
     int   sceneActorSpeechIdx = 0;
-    int   sceneActorSpeechVar = 0;     // 0=Auto, 1..8 specific voice line take/variation
+    int   sceneActorSpeechVar = 0;     // 0..6 Delivery Style (Force/Standard/Shouted/etc.)
+    int   sceneActorSpeechTake = 0;    // 0=Auto, 1..20 specific voice line variation/take
     int   sceneCamBookmarkIdx = 0;     // 0..5 (6 Camera Bookmarks)
     bool  sceneCamSmoothGlide = true;
     int   sceneScenarioIdx = 0;        // 0..11 (12 Built-In 1-Click Scenarios)

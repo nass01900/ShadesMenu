@@ -1693,13 +1693,13 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
             }
 
             const float stepH = 23.0f * sc;
-            const float transformEstH = (selKind != 4) ? (316.0f * sc) : (218.0f * sc);
+            const float transformEstH = (selKind != 4) ? (346.0f * sc) : (218.0f * sc);
             const float assetEstH     = (selKind != 4)
                                       ? (g_secAssetOpen ? (hud.sceneAssetScanned
                                           ? (selKind == 0 ? 450.0f * sc : selKind == 1 ? 380.0f * sc : selKind == 2 ? 270.0f * sc : 285.0f * sc)
                                           : 64.0f * sc) : 26.0f * sc)
                                       : 0.0f;
-            const float contextEstH   = g_secContextOpen ? ((totalRows - 7) * stepH + ((selKind == 1 || selKind == 2) ? 185.0f * sc : 108.0f * sc)) : 26.0f * sc;
+            const float contextEstH   = g_secContextOpen ? ((totalRows - 7) * stepH + ((selKind == 1 || selKind == 2) ? 215.0f * sc : 108.0f * sc)) : 26.0f * sc;
             const float estContentH   = (g_secTransformOpen ? transformEstH : 26.0f * sc) + assetEstH + contextEstH;
             const float maxDetSc = std::max(0.0f, estContentH - clipH);
             if (!ddOpen && hasPtr && in->mouseWheel != 0.0f && hitRect(mx, my, rx, clipTop, rw, clipH)) {
@@ -2261,7 +2261,30 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                                       ptrInDet, mx, my, clicked, navAccept, &s.sceneActorSpeechVar, (int)kStyleOpts.size(), navLeft, navRight)) {
                         openIntDropdownC(206, ctlX, cy, ctlW, propH - 2.0f, &s.sceneActorSpeechVar, kStyleOpts);
                     }
-                    cy += propH + 5.0f * sc;
+                    cy += propH + 2.0f * sc;
+
+                    // Row 13b: Voice Variation / Take Picker (Auto or Take #1..#20) + Quick Next Button!
+                    if (selKind == 1) {
+                        static const std::vector<const char*> kTakeOpts = {
+                            "Auto (Random)", "Take #1", "Take #2", "Take #3", "Take #4", "Take #5",
+                            "Take #6", "Take #7", "Take #8", "Take #9", "Take #10",
+                            "Take #11", "Take #12", "Take #13", "Take #14", "Take #15",
+                            "Take #16", "Take #17", "Take #18", "Take #19", "Take #20"
+                        };
+                        s.sceneActorSpeechTake = std::clamp(s.sceneActorSpeechTake, 0, (int)kTakeOpts.size() - 1);
+                        d->drawText(d->user, ix, cy + 5.0f * sc, 9.0f * sc, kUeMuted, "Voice Take");
+                        if (ueDropdownBox(d, ctlX, cy, ddSubW, propH - 2.0f, sc, kTakeOpts[s.sceneActorSpeechTake], 242, false,
+                                          ptrInDet, mx, my, clicked, false, &s.sceneActorSpeechTake, (int)kTakeOpts.size(), false, false)) {
+                            openIntDropdownC(242, ctlX, cy, ddSubW, propH - 2.0f, &s.sceneActorSpeechTake, kTakeOpts);
+                        }
+                        if (ueButton(d, ctlX + ddSubW + 3.0f * sc, cy, miniBtnW, propH - 2.0f, sc, "Next", kUeBlue, false, false, ptrInDet, mx, my, clicked, false)) {
+                            s.sceneActorSpeechTake = (s.sceneActorSpeechTake % 20) + 1;
+                            g_pendingActions.push_back(ActionId::SceneActorSpeakNow);
+                        }
+                        cy += propH + 3.0f * sc;
+                    } else {
+                        cy += 3.0f * sc;
+                    }
 
                     // Row 14: Apply AI | All NPCs | Play Emote
                     float bw3 = (iw - 8.0f * sc) / 3.0f;
@@ -2276,9 +2299,11 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                     }
                     cy += 27.0f * sc;
 
-                    // Row 15: Scan Voice (116) | Speak Line
+                    // Row 15: Scan Voice | Speak Line
                     float hw = (iw - 4.0f * sc) * 0.5f;
-                    if (ueButton(d, ix, cy, hw, 23.0f * sc, sc, "Scan Voice (116)", kUeOrange, zDet && g_detailsRow == 15 && (g_detailsCol % 2) == 0, hud.sceneSpeechValidCount > 0, ptrInDet, mx, my, clicked, navAccept)) {
+                    char scanLbl[32];
+                    std::snprintf(scanLbl, sizeof(scanLbl), "Scan Voice (%d)", (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0])));
+                    if (ueButton(d, ix, cy, hw, 23.0f * sc, sc, scanLbl, kUeOrange, zDet && g_detailsRow == 15 && (g_detailsCol % 2) == 0, hud.sceneSpeechValidCount > 0, ptrInDet, mx, my, clicked, navAccept)) {
                         g_pendingActions.push_back(ActionId::SceneActorScanVoice);
                     }
                     if (ueButton(d, ix + hw + 4.0f * sc, cy, hw, 23.0f * sc, sc, "Speak Line", kUeBlue, zDet && g_detailsRow == 15 && (g_detailsCol % 2) == 1, false, ptrInDet, mx, my, clicked, navAccept)) {
