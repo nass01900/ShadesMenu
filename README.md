@@ -2,6 +2,9 @@
 
 **An all-in-one GTA VI mod menu, live engine tuner, and UE5-style Scene Creator Studio — powered by ScriptHookVI & DirectRAGE.**
 
+> [!WARNING]
+> **Early Build Disclaimer:** ShadesMenu is currently in a **very early build**. With the sheer number of options packed into the menu, some features may not work as intended or may behave unexpectedly. A lot of systems are actively being worked on for upcoming hotfixes as we speak—especially upgrading and polishing the **Scene Creator Studio** to make it even better. That said, there are already **way more than enough working features** here to completely break the game, mess around, and have a blast!
+
 > **One-click download, extract & play.** Every release ships as a single all-in-one `.zip` bundled with ScriptHookVI, the compiled `ShadesMenu.asi`, external catalogs, 26k+ object/MLO data packs, and sample macros.
 
 ---
