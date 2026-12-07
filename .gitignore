@@ -1,0 +1,26 @@
+# Build outputs & MSVC intermediates
+build/
+out/
+backups/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.asi
+*.dll
+*.exe
+
+# Runtime logs, user configs, backups
+*.log
+*.ini
+*.bak
+*.tmp
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+__pycache__/
+*.pyc

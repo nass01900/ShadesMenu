@@ -1,0 +1,53 @@
+﻿param(
+    [switch]$DebugBuild
+)
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$sdkDir = Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\sdk"
+$outDir = Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\scripts"
+$buildDir = Join-Path $root "build"
+
+New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+$vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found; install VS 2022 Build Tools." }
+$vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
+$vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
+
+$sources = Get-ChildItem -Path (Join-Path $root "src") -Recurse -Filter "*.cpp" |
+    Sort-Object FullName |
+    ForEach-Object { "`"$($_.FullName)`"" }
+
+$optFlag = if ($DebugBuild) { "/Od /Zi /D_DEBUG" } else { "/O2 /DNDEBUG" }
+$stagedAsi = Join-Path $buildDir "ShadesMenu.asi"
+$outAsi = Join-Path $outDir "ShadesMenu.asi"
+$libPath = Join-Path $sdkDir "ScriptHookVI.lib"
+
+$cmd = "`"$vcvars`" >nul && cl.exe /nologo /std:c++20 /utf-8 /EHsc /W3 /MD /LD $optFlag /I`"$sdkDir`" /I`"$(Join-Path $root 'src')`" /Fo`"$buildDir\\`" /Fe`"$stagedAsi`" $($sources -join ' ') `"$libPath`" user32.lib winmm.lib"
+
+Write-Host "Building ShadesMenu.asi (x64)..." -ForegroundColor Cyan
+cmd.exe /c $cmd
+if ($LASTEXITCODE -ne 0) {
+    throw "Compilation failed with exit code $LASTEXITCODE"
+}
+
+$fi = Get-Item $stagedAsi
+Write-Host ("Compiled & linked: {0} ({1:N0} bytes)" -f $fi.FullName, $fi.Length) -ForegroundColor Green
+
+try {
+    Copy-Item -Path $stagedAsi -Destination $outAsi -Force -ErrorAction Stop
+    Write-Host ("Deployed to scripts: {0}" -f $outAsi) -ForegroundColor Green
+} catch {
+    Write-Host ("NOTE: {0} is currently locked by a running process (e.g., the game). Fresh binary is ready at {1} — unload/close the game and re-run build.ps1 or copy it over." -f $outAsi, $stagedAsi) -ForegroundColor Yellow
+}
+
+$catalogDst = Join-Path $outDir "ShadesCatalog.json"
+$catalogSrc = Join-Path $root "..\Contentfolder\Menyoo-DX12-v3.1.0-Windows-x64\config\names.json"
+if ((-not (Test-Path $catalogDst)) -and (Test-Path $catalogSrc)) {
+    Copy-Item -Path $catalogSrc -Destination $catalogDst -Force
+    Write-Host ("Deployed external catalog: {0}" -f $catalogDst) -ForegroundColor Green
+}
