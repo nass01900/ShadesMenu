@@ -1999,6 +1999,42 @@ void buildMenuTreeLocked() {
 }
 
 // ============================================================================
+// SEH CrashShield Wrappers for Bespoke Scene Studio DX12 UI
+// ============================================================================
+static bool sehRenderStudioOverlays(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime) {
+    __try {
+        studio::renderViewportOverlays(d, in, hud, dt, animTime);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            char b[128]{};
+            std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioOverlays",
+                static_cast<unsigned long>(GetExceptionCode()));
+            shviLog(b);
+        }
+        return false;
+    }
+}
+
+static bool sehRenderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime,
+                                     bool padConn, bool padX, bool padY, bool& outExit) {
+    outExit = false;
+    __try {
+        outExit = studio::renderStudioWorkspace(d, in, hud, dt, animTime, padConn, padX, padY);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        char b[128]{};
+        std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioWorkspace — closing workspace safely",
+            static_cast<unsigned long>(GetExceptionCode()));
+        shviLog(b);
+        outExit = true;
+        return false;
+    }
+}
+
+// ============================================================================
 // Live DX12 HUD Overlays (Rendered via NodDrawApi)
 // ============================================================================
 static void renderHudOverlays(const NodDrawApi* d, const NodInput* in, const Theme& th, const HudSnapshot& hud, float dt) {
@@ -2083,8 +2119,8 @@ static void renderHudOverlays(const NodDrawApi* d, const NodInput* in, const The
         drawTextCenter(d, W * 0.5f, cy + 5.0f * sc, 11.5f * sc, col(th.text, 0.94f), buf);
     }
 
-    // 3B. Bespoke 3D Viewport Studio Overlays (Ground Ring + Facing Arrow, 3D XYZ Axis Gizmo, 3D FX Beacons, Flight Bar)
-    studio::renderViewportOverlays(d, in, hud, dt, g_time);
+    // 3B. Bespoke 3D Viewport Studio Overlays (SEH-guarded: Ground Ring + Facing Arrow, 3D XYZ Axis Gizmo, 3D FX Beacons, Flight Bar)
+    sehRenderStudioOverlays(d, in, hud, dt, g_time);
 
     // 4. Right-Edge Stack: Floating Active-Mods HUD (hidden while Studio Right Dock is visible!)
     float rightY = 16.0f * sc;
@@ -2512,7 +2548,8 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         }
         const bool padX = pad.connected && pad.pressed(shades::engine::gamepad::kBtnX);
         const bool padY = pad.connected && pad.pressed(shades::engine::gamepad::kBtnY);
-        if (studio::renderStudioWorkspace(d, in, g_hud, dt, g_time, pad.connected, padX, padY)) {
+        bool exitStudio = false;
+        if (!sehRenderStudioWorkspace(d, in, g_hud, dt, g_time, pad.connected, padX, padY, exitStudio) || exitStudio) {
             g_state.sceneWorkspaceOpen = false;
             studio::onClose();
         }

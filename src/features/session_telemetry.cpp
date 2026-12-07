@@ -403,7 +403,7 @@ void logAction(ActionId act, bool inVeh, Vec3 pPos, Hash curWep) {
     char buf[180]{};
     std::snprintf(buf, sizeof(buf), "actionId=%d inVeh=%d pos=(%.1f,%.1f,%.1f) wep=0x%08X",
         static_cast<int>(act), inVeh ? 1 : 0, pPos.x, pPos.y, pPos.z, (unsigned)curWep);
-    writeLine("ACTION", buf, false);
+    writeLine("ACTION", buf, true);
 }
 
 void logToast(const std::string& msg) {

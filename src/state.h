@@ -483,6 +483,12 @@ enum class ActionId : uint32_t {
     SceneSnapBBoxGround,
     SceneAttachToSelectedPrev,
     SceneDetachParent,
+    // Shades Studio 2.3 — Experimental Blueprint Mode (Hierarchy, Bone Attach & BP Clone)
+    SceneSetBlueprintRoot,
+    SceneAttachToBlueprintRoot,
+    SceneSnapChildToBone,
+    SceneCloneBlueprint,
+    SceneDetachAllChildren,
     SceneSeqAddKeyframe,
     SceneSeqClearKeyframes,
     SceneSeqPlayToggle,
@@ -564,10 +570,14 @@ struct SavedPos {
 struct SceneOutlinerRow {
     int   uid = 0;
     int   parentUid = 0;  // 0=root, >0 attached to parent entity UID
+    int   realItemIdx = 0;// real index in g_items (stays valid when tree-grouped!)
     int   kind = 0;       // 0=Veh, 1=NPC, 2=Animal, 3=Prop, 4=FX
     bool  frozen = true;
     bool  invincible = false;
     bool  pending = false;
+    bool  isBpRoot = false;
+    int   bpChildCount = 0;
+    int   attachBoneIdx = 0;
     float dist = 0.0f;
     char  label[48]{};
     char  roleTag[24]{};
@@ -724,6 +734,12 @@ struct HudSnapshot {
     float sceneSeqTotalDur      = 0.0f;
     char  sceneSelParentLabel[48] = "None (Root)";
     char  sceneSelBBoxInfo[64]    = "--";
+    // Experimental Blueprint Mode live HUD telemetry
+    int   sceneActiveBpRootUid    = 0;
+    char  sceneActiveBpLabel[48]  = "None";
+    bool  sceneSelIsBpRoot        = false;
+    int   sceneSelParentUid       = 0;
+    int   sceneSelBpChildCount    = 0;
     // Per-Asset Capability Scanner & Per-Actor Scenario Scanner live HUD telemetry
     bool     sceneAssetScanned     = false;
     uint32_t sceneAssetCapMask     = 0u; // bit0=DrawData/Alpha, 1=Tint, 2=Fragment, 3=Physics, 4=Burn, 5=MatFill, 6=VehShader, 7=Metabolism
@@ -1460,6 +1476,14 @@ struct ShadesState {
     int   sceneAnimalVocalIdx  = 0;       // Index into 7 animal vocalizations
     int   sceneActorScenIdx    = 0;       // Index into actor's scanned/compatible scenarios (or filtered list)
     char  sceneScenSearch[48]{};          // Live search filter string for scenarios (shared UI -> scene_creator)
+    // Shades Studio 2.3 — Experimental Blueprint Mode (Hierarchy, Outliner Drag-Attach & Bone Slots)
+    bool  sceneBlueprintMode     = false; // Enables Blueprint Mode strip, badges & Outliner drag-attach
+    bool  sceneBpAutoAttachPlace = false; // Auto-attach newly placed entities to active Blueprint Head
+    int   sceneEditAttachBoneIdx = 0;     // 0=Root, 1=Head, 2=RHand, 3=LHand, 4=Pelvis, 5=Spine, 6=Feet
+    bool  sceneEditAttachCol     = false; // Collision toggle on attached Blueprint child (default OFF)
+    bool  sceneBpDragPending     = false; // UI -> Script bridge for Outliner Drag-and-Drop Attach/Detach
+    int   sceneBpDragSrcUid      = 0;
+    int   sceneBpDragDstUid      = 0;     // 0 = Detach to World Root
 
     // ---- Settings ----
     bool  lockControlsOpen = true;

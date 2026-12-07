@@ -177,14 +177,20 @@ struct SceneItem {
     float       fxPulseSec = 0.65f;
     float       fxAccum = 0.0f;
 
-    // Scene Studio 2.0: Parent/Child Attachment Hierarchy & Native Entity Resizer
+    // Scene Studio 2.0 / 2.3: Blueprint Mode Parent/Child Attachment Hierarchy & Native Entity Resizer
     int         parentUid = 0;
+    bool        isBlueprintRoot = false;
+    int         attachBoneIdx = 0;      // 0=Entity Root, 1=Head, 2=RHand, 3=LHand, 4=Pelvis, 5=Spine, 6=Feet
+    bool        attachCollision = false;// Default false so attached props don't ragdoll/launch NPCs
+    bool        attachPending = false;  // Deferred auto-attach once both parent & child finish streaming
+    bool        entAttached = false;    // Local mirror of live RAGE attachment state (avoids untested IS_ENTITY_ATTACHED native)
     Vec3        attachOff{};
     Vec3        attachRot{};
     float       scaleXY = 1.0f;
     float       scaleZ  = 1.0f;
 
     // Scene Studio 2.2: Scanned Per-Asset Material, Visual, Physics & Fragment state
+    bool        fragBroken = false;     // Guard: never write fwEntity::SetMatrix scale on shattered fragInst!
     bool        visible = true;
     bool        collision = true;
     bool        dynamicPhys = false;
@@ -209,6 +215,8 @@ struct TransformUndoEntry {
     Vec3  pos{};
     Vec3  rot{};
     Vec3  anchor{};
+    Vec3  attachOff{};
+    Vec3  attachRot{};
     float scaleXY = 1.0f;
     float scaleZ  = 1.0f;
 };
@@ -234,6 +242,12 @@ struct CamBookmark {
 
 static std::vector<SceneItem> g_items;
 static int         g_nextUid = 1;
+static int         g_activeBpRootUid = 0;
+static bool        g_outlinerSnapDirty = true;
+static int         g_outlinerRefreshTick = 0;
+static int         g_scaleCheckTick = 0;
+static std::vector<SceneOutlinerRow> g_cachedOutlinerRows;
+static int         g_cachedCounts[4]{}; // veh, act, prp, fx
 static std::string g_sceneName = "Untitled Scene";
 static bool        g_actionLive = false;
 static CamBookmark g_camSlots[6]{};
@@ -270,6 +284,8 @@ static float g_lastEditScale = 1.0f, g_lastEditScaleXY = 1.0f, g_lastEditScaleZ 
 static bool  g_lastEditVisible = true, g_lastEditCollision = true, g_lastEditDynamic = false, g_lastEditGravity = true, g_lastEditKickable = false;
 static float g_lastEditAlpha = 255.0f, g_lastEditTintIdx = 0.0f, g_lastEditBurn = 0.0f, g_lastEditMatFill = 0.0f, g_lastEditLod = 300.0f;
 static float g_lastEditBreakScale = 1.0f, g_lastEditVehDirt = 0.0f, g_lastEditVehLivery = 0.0f;
+static int   g_lastEditAttachBone = 0;
+static bool  g_lastEditAttachCol  = false;
 static std::vector<uint32_t> g_sceneVehPartHashes;
 static std::vector<int>      g_sceneVehLookIndices;
 static int                   g_sceneVehScannedUid = -1;
@@ -674,28 +690,105 @@ static constexpr const char* kSpeechStyleParams[7] = {
     "SPEECH_PARAMS_STANDARD"
 };
 
+// ---- Blueprint Hierarchy Safety Helpers (Cycle-proof, Bone-aware, Crash-safe!) ----
+static bool isFiniteVec3(const Vec3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+static bool wouldCreateAttachCycle(int childUid, int candidateParentUid) {
+    if (childUid <= 0 || candidateParentUid <= 0 || childUid == candidateParentUid) return true;
+    int cur = candidateParentUid;
+    for (int depth = 0; depth < 16 && cur > 0; ++depth) {
+        if (cur == childUid) return true;
+        int next = 0;
+        for (const auto& it : g_items) {
+            if (it.uid == cur) { next = it.parentUid; break; }
+        }
+        cur = next;
+    }
+    return false;
+}
+
+static int countBlueprintChildren(int parentUid) {
+    if (parentUid <= 0) return 0;
+    int n = 0;
+    for (const auto& it : g_items) if (it.parentUid == parentUid) ++n;
+    return n;
+}
+
+static int resolveAttachBoneIdx(const SceneItem& parent, int bonePresetIdx) {
+    if (bonePresetIdx <= 0 || (parent.kind != 1 && parent.kind != 2)) return 0;
+    if (!parent.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(parent.ent)) return 0;
+    // bonePresetIdx 1..6 maps directly onto verified GTA VI kSpoonerBones[0..5] (Head, RHand, LHand, Pelvis, Spine, Feet)!
+    int ki = bonePresetIdx - 1;
+    if (ki < 0 || ki >= 6) return 0;
+    const auto& bp = data::kSpoonerBones[ki];
+    int idx = -1;
+    if (bp.primaryHash != 0u)  idx = N::ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(parent.ent, bp.primaryHash);
+    if (idx < 0 && bp.fallbackHash != 0u) idx = N::ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(parent.ent, bp.fallbackHash);
+    return (idx >= 0) ? idx : 0;
+}
+
+// Pure-math world -> parent-local coordinate transform (ZERO native calls, 100% crash-proof!)
+static Vec3 worldToParentLocal(const Vec3& childWorld, const Vec3& parWorld, const Vec3& parRotDeg) {
+    Vec3 d{ childWorld.x - parWorld.x, childWorld.y - parWorld.y, childWorld.z - parWorld.z };
+    // Inverse yaw rotation (Z-up RAGE heading)
+    float yaw = parRotDeg.z * kDeg2Rad;
+    float c = std::cos(yaw), s = std::sin(yaw);
+    return Vec3{
+         d.x * c + d.y * s,
+        -d.x * s + d.y * c,
+         d.z
+    };
+}
+
 // Helper: apply exact position and/or rotation in RADIANS using verified SDK natives!
-static void applyEntityTransform(const SceneItem& it, bool applyPos, bool applyRot) {
+static void applyEntityTransform(SceneItem& it, bool applyPos, bool applyRot) {
     if (it.kind == 4 || it.spawnPending || !it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) return;
     if (it.parentUid > 0) {
-        // Attached child entity: re-attach with updated local offset & rotation
+        if (wouldCreateAttachCycle(it.uid, it.parentUid)) return;
         for (const auto& par : g_items) {
-            if (par.uid == it.parentUid && par.kind != 4 && par.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(par.ent)) {
-                N::ENTITY::ATTACH_ENTITY_TO_ENTITY(it.ent, par.ent, 0,
-                    it.attachOff,
-                    Vec3{ it.attachRot.x * kDeg2Rad, it.attachRot.y * kDeg2Rad, it.attachRot.z * kDeg2Rad },
-                    false, true, false, true, 2);
+            if (par.uid == it.parentUid && par.kind != 4 && !par.spawnPending &&
+                par.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(par.ent))
+            {
+                if (it.ent == par.ent) return;
+                Vec3 safeOff{
+                    std::isfinite(it.attachOff.x) ? std::clamp(it.attachOff.x, -40.0f, 40.0f) : 0.0f,
+                    std::isfinite(it.attachOff.y) ? std::clamp(it.attachOff.y, -40.0f, 40.0f) : 0.0f,
+                    std::isfinite(it.attachOff.z) ? std::clamp(it.attachOff.z, -25.0f, 35.0f) : 0.0f
+                };
+                Vec3 safeRotRad{
+                    (std::isfinite(it.attachRot.x) ? it.attachRot.x : 0.0f) * kDeg2Rad,
+                    (std::isfinite(it.attachRot.y) ? it.attachRot.y : 0.0f) * kDeg2Rad,
+                    (std::isfinite(it.attachRot.z) ? it.attachRot.z : 0.0f) * kDeg2Rad
+                };
+                // Cleanly detach previous link if already attached before re-attaching
+                if (it.entAttached) {
+                    N::ENTITY::DETACH_ENTITY(it.ent, false, false);
+                    it.entAttached = false;
+                }
+                int boneIdx = resolveAttachBoneIdx(par, it.attachBoneIdx);
+                const bool childIsPed = (it.kind == 1 || it.kind == 2);
+                // Exact natives.h order: (ent, parent, boneIdx, offset, rotRad, softPin, collision, isPed, fixedRot, rotOrder)
+                N::ENTITY::ATTACH_ENTITY_TO_ENTITY(it.ent, par.ent, boneIdx,
+                    safeOff, safeRotRad,
+                    false, it.attachCollision, childIsPed, true, 2);
+                it.entAttached = true;
+                if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
+                    E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, childIsPed);
+                }
                 return;
             }
         }
+        return;
     }
     if (applyPos) {
-        if (std::isfinite(it.stagedPos.x) && std::isfinite(it.stagedPos.y) && std::isfinite(it.stagedPos.z)) {
+        if (isFiniteVec3(it.stagedPos)) {
             N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(it.ent, it.stagedPos);
         }
     }
     if (applyRot) {
-        if (std::isfinite(it.stagedRot.x) && std::isfinite(it.stagedRot.y) && std::isfinite(it.stagedRot.z)) {
+        if (isFiniteVec3(it.stagedRot)) {
             Vec3 rotRad{
                 it.stagedRot.x * kDeg2Rad,
                 it.stagedRot.y * kDeg2Rad,
@@ -708,8 +801,8 @@ static void applyEntityTransform(const SceneItem& it, bool applyPos, bool applyR
             }
         }
     }
-    // Preserve native entity scale after any position/rotation matrix update!
-    if (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f) {
+    // Preserve native entity scale after any position/rotation matrix update (NEVER on shattered fragInst!)
+    if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
         E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
     }
 }
@@ -853,6 +946,7 @@ static std::string resolveDiskSlotPath(int slotIdx) {
 }
 
 static void rebuildOutlinerLocked() {
+    g_outlinerSnapDirty = true;
     std::vector<std::string> labels;
     labels.reserve(g_items.size() + 1);
     for (size_t i = 0; i < g_items.size(); ++i) {
@@ -862,8 +956,9 @@ static void rebuildOutlinerLocked() {
                         : (it.kind == 2) ? "ANM"
                         : (it.kind == 3) ? "PRP" : "FX";
         char buf[128]{};
-        std::snprintf(buf, sizeof(buf), "#%zu [%s] %s%s",
-            i + 1, tag, it.label.c_str(),
+        std::snprintf(buf, sizeof(buf), "#%zu [%s]%s %s%s",
+            i + 1, tag, it.isBlueprintRoot ? "[BP]" : (it.parentUid > 0 ? " >" : ""),
+            it.label.c_str(),
             it.spawnPending ? " (spawning...)" : (it.frozen ? " [FRZ]" : ""));
         labels.push_back(buf);
     }
@@ -891,19 +986,35 @@ static void syncSelectedToUiState(ShadesState& s) {
     }
     if (sel->uid != g_lastSelectedUid) {
         g_lastSelectedUid = sel->uid;
-        if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-            sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
+        if (sel->parentUid > 0) {
+            // Attached Blueprint child: sliders always reflect local parent/bone offset & rotation!
+            s.sceneEditOffX  = std::clamp(sel->attachOff.x, -20.0f, 20.0f);
+            s.sceneEditOffY  = std::clamp(sel->attachOff.y, -20.0f, 20.0f);
+            s.sceneEditOffZ  = std::clamp(sel->attachOff.z, -10.0f, 25.0f);
+            s.sceneEditPitch = sel->attachRot.x;
+            s.sceneEditRoll  = sel->attachRot.y;
+            s.sceneEditYaw   = sel->attachRot.z;
+            s.sceneEditAttachBoneIdx = std::clamp(sel->attachBoneIdx, 0, 6);
+            s.sceneEditAttachCol     = sel->attachCollision;
+        } else {
+            if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
+                sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
+            }
+            // Keep anchor synced if entity drifted far from anchor (>19m)
+            if (vLen(vSub(sel->stagedPos, sel->anchorPos)) > 19.0f) {
+                sel->anchorPos = sel->stagedPos;
+            }
+            s.sceneEditOffX  = std::clamp(sel->stagedPos.x - sel->anchorPos.x, -20.0f, 20.0f);
+            s.sceneEditOffY  = std::clamp(sel->stagedPos.y - sel->anchorPos.y, -20.0f, 20.0f);
+            s.sceneEditOffZ  = std::clamp(sel->stagedPos.z - sel->anchorPos.z, -10.0f, 25.0f);
+            s.sceneEditPitch = sel->stagedRot.x;
+            s.sceneEditRoll  = sel->stagedRot.y;
+            s.sceneEditYaw   = sel->stagedRot.z;
+            s.sceneEditAttachBoneIdx = 0;
+            s.sceneEditAttachCol     = false;
         }
-        // Keep anchor synced if entity drifted far from anchor (>19m)
-        if (vLen(vSub(sel->stagedPos, sel->anchorPos)) > 19.0f) {
-            sel->anchorPos = sel->stagedPos;
-        }
-        s.sceneEditOffX  = std::clamp(sel->stagedPos.x - sel->anchorPos.x, -20.0f, 20.0f);
-        s.sceneEditOffY  = std::clamp(sel->stagedPos.y - sel->anchorPos.y, -20.0f, 20.0f);
-        s.sceneEditOffZ  = std::clamp(sel->stagedPos.z - sel->anchorPos.z, -10.0f, 25.0f);
-        s.sceneEditPitch = sel->stagedRot.x;
-        s.sceneEditRoll  = sel->stagedRot.y;
-        s.sceneEditYaw   = sel->stagedRot.z;
+        g_lastEditAttachBone = s.sceneEditAttachBoneIdx;
+        g_lastEditAttachCol  = s.sceneEditAttachCol;
         s.sceneEditFrozen = sel->frozen;
         s.sceneEditInvincible = sel->invincible;
         s.sceneEditScaleXY = std::clamp(sel->scaleXY, 0.20f, 5.00f);
@@ -1243,6 +1354,181 @@ static Vec3 snapToGround(Vec3 pos) {
     return snapToGroundSafe(pos, pos.z, true);
 }
 
+// Upgraded "Lower to Ground" (works on Props, Vehicles, NPCs & Animals — supports interiors, tables, rooftops & terrain!)
+static bool lowerEntityToGround(SceneItem& sel, ShadesState& s, std::string& outMsg) {
+    if (sel.kind == 4) { outMsg = "FX Emitters don't snap to ground"; return false; }
+    if (sel.spawnPending || !sel.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel.ent)) {
+        outMsg = "Entity is still spawning or invalid";
+        return false;
+    }
+    if (sel.parentUid > 0) {
+        outMsg = "Detach from Blueprint first to snap to ground";
+        return false;
+    }
+
+    Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(sel.ent, true);
+    if (!isFiniteVec3(cur)) cur = sel.stagedPos;
+
+    // Probe straight down starting JUST above entity first (finds interior floors, balconies & rooftops
+    // instead of snapping UP onto a ceiling/roof above!), then falls back to wider sweeps.
+    float gz = cur.z;
+    bool gotGz = false;
+    static constexpr float kProbeOffsets[4] = { 0.35f, 2.5f, 15.0f, 60.0f };
+    for (float off : kProbeOffsets) {
+        float cand = 0.0f;
+        if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ cur.x, cur.y, cur.z + off, 0.0f }, 0, &cand) != 0) {
+            if (std::isfinite(cand) && cand > -50.0f && !(cur.z > 2.0f && cand <= 0.15f)) {
+                gz = cand;
+                gotGz = true;
+                break;
+            }
+        }
+    }
+
+    if (sel.kind == 3) {
+        // Prop: 100% verified GET_GROUND_Z_FOR_3D_COORD + ShadesData BBox bottom offset (never calls crashing PLACE_OBJECT_ON_GROUND_PROPERLY!)
+        if (!gotGz) {
+            outMsg = "No ground surface found beneath " + sel.label;
+            return false;
+        }
+        float zOff = 0.0f;
+        if (const auto* info = shades::sdata::findObjectByHash(sel.hash32)) {
+            if (std::isfinite(info->minZ)) {
+                zOff = -info->minZ * std::clamp(sel.scaleZ, 0.20f, 5.0f);
+            }
+        }
+        sel.stagedPos = Vec3{ cur.x, cur.y, gz + zOff };
+        applyEntityTransform(sel, true, true);
+        if (sel.frozen) N::ENTITY::FREEZE_ENTITY_POSITION(sel.ent, true);
+    } else if (sel.kind == 0) {
+        if (gotGz) N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(sel.ent, Vec3{ cur.x, cur.y, gz + 0.25f });
+        if (sel.frozen) N::ENTITY::FREEZE_ENTITY_POSITION(sel.ent, false);
+        N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle(sel.ent));
+        Vec3 vAfter = N::ENTITY::GET_ENTITY_COORDS(sel.ent, true);
+        sel.stagedPos = isFiniteVec3(vAfter) ? vAfter : Vec3{ cur.x, cur.y, gz + 0.25f };
+        applyEntityTransform(sel, false, true);
+        if (sel.frozen) N::ENTITY::FREEZE_ENTITY_POSITION(sel.ent, true);
+    } else {
+        // NPC / Animal: SET_ENTITY_COORDS places feet flush on groundZ
+        if (!gotGz) { outMsg = "No ground surface found beneath " + sel.label; return false; }
+        sel.stagedPos = Vec3{ cur.x, cur.y, gz + 0.04f };
+        N::ENTITY::SET_ENTITY_COORDS(sel.ent, sel.stagedPos);
+        applyEntityTransform(sel, false, true);
+    }
+
+    sel.anchorPos = sel.stagedPos;
+    s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
+    g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
+    g_outlinerSnapDirty = true;
+    outMsg = "Lowered " + sel.label + " flush to ground";
+    return true;
+}
+
+// ---- Blueprint Mode Attach / Detach Helpers ----
+static bool detachItemClean(SceneItem& item, ShadesState* sOpt = nullptr) {
+    if (item.parentUid == 0 && !item.attachPending && !item.entAttached) return false;
+    if (item.kind != 4 && item.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(item.ent)) {
+        if (item.entAttached || item.parentUid > 0) {
+            N::ENTITY::DETACH_ENTITY(item.ent, true, true);
+        }
+        Vec3 liveP = N::ENTITY::GET_ENTITY_COORDS(item.ent, true);
+        if (isFiniteVec3(liveP)) {
+            item.stagedPos = liveP;
+            item.anchorPos = liveP;
+        }
+        N::ENTITY::FREEZE_ENTITY_POSITION(item.ent, item.frozen);
+    }
+    item.parentUid = 0;
+    item.attachPending = false;
+    item.entAttached = false;
+    item.attachBoneIdx = 0;
+    item.attachOff = Vec3{ 0, 0, 0 };
+    item.attachRot = Vec3{ 0, 0, 0 };
+    if (sOpt) {
+        sOpt->sceneEditOffX = sOpt->sceneEditOffY = sOpt->sceneEditOffZ = 0.0f;
+        sOpt->sceneEditPitch = item.stagedRot.x;
+        sOpt->sceneEditRoll  = item.stagedRot.y;
+        sOpt->sceneEditYaw   = item.stagedRot.z;
+        sOpt->sceneEditAttachBoneIdx = 0;
+        sOpt->sceneEditAttachCol = false;
+        g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
+        g_lastEditPitch = item.stagedRot.x; g_lastEditRoll = item.stagedRot.y; g_lastEditYaw = item.stagedRot.z;
+        g_lastEditAttachBone = 0; g_lastEditAttachCol = false;
+    }
+    g_outlinerSnapDirty = true;
+    return true;
+}
+
+static void detachAllChildrenOf(int parentUid) {
+    if (parentUid <= 0) return;
+    for (auto& ch : g_items) {
+        if (ch.parentUid == parentUid) {
+            detachItemClean(ch, nullptr);
+        }
+    }
+}
+
+static bool attachItemToParent(int childUid, int parentUid, ShadesState& s, std::string& outMsg, bool snapToOrigin = false) {
+    SceneItem* child = findItemByUid(childUid);
+    SceneItem* par   = findItemByUid(parentUid);
+    if (!child || !par) { outMsg = "Parent or child entity not found"; return false; }
+    if (child->uid == par->uid) { outMsg = "Cannot attach an entity to itself"; return false; }
+    if (child->kind == 4 || par->kind == 4) { outMsg = "FX Emitters cannot be Blueprint attached"; return false; }
+    if (child->spawnPending || par->spawnPending || !child->ent.valid() || !par->ent.valid() ||
+        !N::ENTITY::DOES_ENTITY_EXIST(child->ent) || !N::ENTITY::DOES_ENTITY_EXIST(par->ent))
+    {
+        outMsg = "Both Blueprint parent & child must be live spawned entities";
+        return false;
+    }
+    if (wouldCreateAttachCycle(child->uid, par->uid)) {
+        outMsg = "Blocked circular Blueprint attachment!";
+        return false;
+    }
+
+    // Preserve exact world placement using pure-math inverse parent rotation (ZERO risky native calls!)
+    Vec3 localOff{ 0.0f, 0.0f, 0.0f };
+    Vec3 localRot{ 0.0f, 0.0f, 0.0f };
+    if (!snapToOrigin) {
+        Vec3 cPos  = N::ENTITY::GET_ENTITY_COORDS(child->ent, true);
+        Vec3 pPosE = N::ENTITY::GET_ENTITY_COORDS(par->ent, true);
+        Vec3 lo    = worldToParentLocal(cPos, pPosE, par->stagedRot);
+        if (isFiniteVec3(lo)) {
+            localOff = Vec3{
+                std::clamp(lo.x, -20.0f, 20.0f),
+                std::clamp(lo.y, -20.0f, 20.0f),
+                std::clamp(lo.z, -10.0f, 25.0f)
+            };
+        }
+        localRot = Vec3{
+            child->stagedRot.x - par->stagedRot.x,
+            child->stagedRot.y - par->stagedRot.y,
+            std::fmod(child->stagedRot.z - par->stagedRot.z + 720.0f, 360.0f)
+        };
+    }
+
+    par->isBlueprintRoot = true;
+    g_activeBpRootUid = par->uid;
+    child->parentUid = par->uid;
+    child->attachBoneIdx = 0; // Root/Entity space so preserved world offset matches 1:1!
+    child->attachCollision = false;
+    child->attachPending = false;
+    child->attachOff = localOff;
+    child->attachRot = localRot;
+
+    applyEntityTransform(*child, true, true);
+
+    // Sync sliders if child is currently selected
+    if (SceneItem* sel = getSelectedItem(s)) {
+        if (sel->uid == child->uid) {
+            g_lastSelectedUid = -1;
+            syncSelectedToUiState(s);
+        }
+    }
+    rebuildOutlinerLocked();
+    outMsg = "Blueprint: Attached " + child->label + " -> " + par->label;
+    return true;
+}
+
 static void clearEntireScene() {
     spawner::clearSceneSpawnQueue();
     for (auto& it : g_items) {
@@ -1251,6 +1537,9 @@ static void clearEntireScene() {
         }
     }
     g_items.clear();
+    g_activeBpRootUid = 0;
+    g_outlinerSnapDirty = true;
+    g_cachedOutlinerRows.clear();
     g_undoStack.clear();
     g_redoStack.clear();
     g_seqKeyframes.clear();
@@ -1265,12 +1554,14 @@ static void clearEntireScene() {
 }
 
 static void pushUndoSnapshot(const SceneItem& it) {
-    TransformUndoEntry e{ it.uid, it.stagedPos, it.stagedRot, it.anchorPos, it.scaleXY, it.scaleZ };
+    TransformUndoEntry e{ it.uid, it.stagedPos, it.stagedRot, it.anchorPos, it.attachOff, it.attachRot, it.scaleXY, it.scaleZ };
     if (!g_undoStack.empty()) {
         const auto& top = g_undoStack.back();
         if (top.uid == e.uid &&
-            vLenSq(vSub(top.pos, e.pos)) < 0.0004f &&
-            vLenSq(vSub(top.rot, e.rot)) < 0.01f &&
+            vLenSq(vSub(top.pos, e.pos)) < 0.00001f &&
+            vLenSq(vSub(top.rot, e.rot)) < 0.001f &&
+            vLenSq(vSub(top.attachOff, e.attachOff)) < 0.00001f &&
+            vLenSq(vSub(top.attachRot, e.attachRot)) < 0.001f &&
             std::fabs(top.scaleXY - e.scaleXY) < 0.005f &&
             std::fabs(top.scaleZ - e.scaleZ) < 0.005f) {
             return;
@@ -1352,11 +1643,14 @@ static bool saveJsonProject(const ShadesState& s, const std::string& path) {
             pos = N::ENTITY::GET_ENTITY_COORDS(it.ent, true);
         }
         char hbuf[16]; std::snprintf(hbuf, sizeof(hbuf), "%08X", it.hash32);
-        f << "    {\"uid\":" << it.uid << ",\"parent\":" << it.parentUid << ",\"kind\":" << it.kind
+        f << "    {\"uid\":" << it.uid << ",\"parent\":" << it.parentUid << ",\"bpRoot\":" << (it.isBlueprintRoot ? 1 : 0)
+          << ",\"abone\":" << it.attachBoneIdx << ",\"acol\":" << (it.attachCollision ? 1 : 0)
+          << ",\"kind\":" << it.kind
           << ",\"hash\":\"" << hbuf << "\",\"label\":\"" << jsonEscape(it.label) << "\""
           << ",\"x\":" << pos.x << ",\"y\":" << pos.y << ",\"z\":" << pos.z
           << ",\"rx\":" << it.stagedRot.x << ",\"ry\":" << it.stagedRot.y << ",\"rz\":" << it.stagedRot.z
           << ",\"ax\":" << it.attachOff.x << ",\"ay\":" << it.attachOff.y << ",\"az\":" << it.attachOff.z
+          << ",\"arx\":" << it.attachRot.x << ",\"ary\":" << it.attachRot.y << ",\"arz\":" << it.attachRot.z
           << ",\"frz\":" << (it.frozen ? 1 : 0) << ",\"inv\":" << (it.invincible ? 1 : 0)
           << ",\"kit\":" << it.kitIdx << ",\"anim\":" << it.animIdx
           << ",\"fac\":" << it.factionIdx << ",\"role\":" << it.roleIdx
@@ -1471,10 +1765,18 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
             if (SceneItem* it = findItemByUid(newUid)) {
                 it->fxScale    = extractJsonFieldF(line, "fxScale", 1.5f);
                 it->fxPulseSec = extractJsonFieldF(line, "fxPulse", 0.65f);
+                it->isBlueprintRoot = (extractJsonFieldF(line, "bpRoot", 0) > 0.5f);
+                it->attachBoneIdx   = std::clamp(static_cast<int>(extractJsonFieldF(line, "abone", 0)), 0, 6);
+                it->attachCollision = (extractJsonFieldF(line, "acol", 0) > 0.5f);
                 it->attachOff  = Vec3{ extractJsonFieldF(line, "ax"), extractJsonFieldF(line, "ay"), extractJsonFieldF(line, "az") };
-                it->attachRot  = rot;
+                it->attachRot  = Vec3{
+                    extractJsonFieldF(line, "arx", rot.x),
+                    extractJsonFieldF(line, "ary", rot.y),
+                    extractJsonFieldF(line, "arz", rot.z)
+                };
                 it->scaleXY    = std::clamp(extractJsonFieldF(line, "sxy", 1.0f), 0.20f, 5.00f);
                 it->scaleZ     = std::clamp(extractJsonFieldF(line, "sz",  1.0f), 0.20f, 5.00f);
+                if (it->isBlueprintRoot && g_activeBpRootUid == 0) g_activeBpRootUid = newUid;
             }
             if (oldUid > 0) oldToNewUid[oldUid] = newUid;
             if (parUid > 0) pendingParents.emplace_back(newUid, parUid);
@@ -1483,7 +1785,14 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
     for (const auto& pp : pendingParents) {
         auto itP = oldToNewUid.find(pp.second);
         if (itP != oldToNewUid.end()) {
-            if (SceneItem* ch = findItemByUid(pp.first)) ch->parentUid = itP->second;
+            if (SceneItem* ch = findItemByUid(pp.first)) {
+                ch->parentUid = itP->second;
+                ch->attachPending = true; // Auto-attach cleanly as soon as both parent & child stream in!
+            }
+            if (SceneItem* par = findItemByUid(itP->second)) {
+                par->isBlueprintRoot = true;
+                if (g_activeBpRootUid == 0) g_activeBpRootUid = par->uid;
+            }
         }
     }
     rebuildOutlinerLocked();
@@ -1871,6 +2180,21 @@ static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
     int rol = (kind == 1 || kind == 2) ? s.sceneActorRoleIdx : 0;
     int uid = queueSceneItem(kind, h32, lbl, targetPos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, frz, s.scenePlaceInvincible, kit, -1, fac, rol, s.sceneActorSpeechIdx);
     if (uid > 0) {
+        if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
+            if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {
+                if (par->kind != 4 && par->uid != uid) {
+                    if (SceneItem* ch = findItemByUid(uid)) {
+                        ch->parentUid = par->uid;
+                        ch->attachBoneIdx = 0;
+                        ch->attachCollision = false;
+                        ch->attachOff = Vec3{ 0.0f, 0.0f, 0.0f };
+                        ch->attachRot = Vec3{ 0.0f, 0.0f, 0.0f };
+                        ch->attachPending = true;
+                        par->isBlueprintRoot = true;
+                    }
+                }
+            }
+        }
         s.sceneSelectedIdx = std::max(0, (int)g_items.size() - 1);
         g_lastSelectedUid = -1;
         pushToast("Placed: " + lbl);
@@ -2051,38 +2375,55 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
-    // 1. Prune deleted/despawned live entities & complete 4-tick ground-settle before freezing!
+    // 1. Prune deleted/despawned live entities, complete 4-tick ground-settle & process deferred Blueprint attachments!
     bool outlinerDirty = false;
+    const bool doScaleDriftCheck = (++g_scaleCheckTick >= 15);
+    if (doScaleDriftCheck) g_scaleCheckTick = 0;
+
     for (int i = (int)g_items.size() - 1; i >= 0; --i) {
         auto& it = g_items[i];
         if (it.kind != 4 && !it.spawnPending) {
             if (!it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) {
+                int deadUid = it.uid;
+                if (g_activeBpRootUid == deadUid) g_activeBpRootUid = 0;
+                if (g_voiceScan.active && g_voiceScan.uid == deadUid) g_voiceScan.active = false;
+                if (g_scenScan.active  && g_scenScan.uid  == deadUid) g_scenScan.active  = false;
                 g_items.erase(g_items.begin() + i);
+                // CRASH FIX: Detach any children referencing the despawned parent so no dangling parentUid remains!
+                detachAllChildrenOf(deadUid);
+                g_undoStack.erase(std::remove_if(g_undoStack.begin(), g_undoStack.end(),
+                    [deadUid](const TransformUndoEntry& u) { return u.uid == deadUid; }), g_undoStack.end());
+                g_redoStack.erase(std::remove_if(g_redoStack.begin(), g_redoStack.end(),
+                    [deadUid](const TransformUndoEntry& u) { return u.uid == deadUid; }), g_redoStack.end());
                 outlinerDirty = true;
                 continue;
             }
             if (it.settleTicks > 0) {
                 --it.settleTicks;
                 if (it.settleTicks == 0) {
-                    if (it.kind == 0) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle(it.ent));
+                    if (it.kind == 0 && it.parentUid == 0) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle(it.ent));
                     if (it.kind == 1 || it.kind == 2) {
                         // Mark settled NPC/Animal as mission-persistent safely after CPedIntelligence finishes init!
                         X::setEntityAsMissionEntity(it.ent, true, true);
                     }
                     it.stagedPos = N::ENTITY::GET_ENTITY_COORDS(it.ent, true);
                     it.anchorPos = it.stagedPos;
-                    applyEntityTransform(it, false, true);
-                    if (it.frozen) N::ENTITY::FREEZE_ENTITY_POSITION(it.ent, true);
+                    if (it.parentUid == 0) {
+                        applyEntityTransform(it, false, true);
+                        if (it.frozen) N::ENTITY::FREEZE_ENTITY_POSITION(it.ent, true);
+                    }
                     if (it.actorSetupPending && (it.kind == 1 || it.kind == 2)) {
                         it.actorSetupPending = false;
                         applyActorSetup(it, playerPed, g_actionLive && !it.frozen);
                     }
-                    if (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f) {
+                    if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
                         E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
                     }
+                    outlinerDirty = true;
                 }
-            } else if (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f) {
-                // Keep native scale intact if vehicle/prop physics rebuilt its transform matrix!
+            } else if (doScaleDriftCheck && !it.fragBroken &&
+                       (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
+                // Keep native scale intact if vehicle/prop physics rebuilt its transform matrix (throttled every 15 ticks!)
                 float curXY = 1.0f, curZ = 1.0f;
                 if (E::rage::getEntityScaleNative(it.ent, curXY, curZ)) {
                     if (std::fabs(curXY - it.scaleXY) > 0.02f || std::fabs(curZ - it.scaleZ) > 0.02f) {
@@ -2092,6 +2433,43 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             }
         }
     }
+
+    // 1b. Process deferred Blueprint attachments (from Auto-Attach on Place, Blueprint Clone & .shades.json Load!)
+    for (auto& it : g_items) {
+        if (!it.attachPending || it.parentUid <= 0) continue;
+        if (it.kind == 4 || it.spawnPending || it.settleTicks > 0 || !it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) continue;
+        SceneItem* par = findItemByUid(it.parentUid);
+        if (!par) {
+            it.parentUid = 0;
+            it.attachPending = false;
+            outlinerDirty = true;
+            continue;
+        }
+        if (par->kind == 4 || par->spawnPending || par->settleTicks > 0 || !par->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(par->ent)) continue;
+        if (wouldCreateAttachCycle(it.uid, par->uid)) {
+            it.parentUid = 0;
+            it.attachPending = false;
+            outlinerDirty = true;
+            continue;
+        }
+        // If auto-attached on placement with zero offset, compute live local offset via pure-math transform
+        if (vLenSq(it.attachOff) < 0.0001f && it.attachBoneIdx == 0) {
+            Vec3 cPos  = N::ENTITY::GET_ENTITY_COORDS(it.ent, true);
+            Vec3 pPosE = N::ENTITY::GET_ENTITY_COORDS(par->ent, true);
+            Vec3 lo    = worldToParentLocal(cPos, pPosE, par->stagedRot);
+            if (isFiniteVec3(lo) && vLen(lo) < 20.0f) {
+                it.attachOff = lo;
+            }
+        }
+        it.attachPending = false;
+        par->isBlueprintRoot = true;
+        applyEntityTransform(it, true, true);
+        if (SceneItem* sel = getSelectedItem(s)) {
+            if (sel->uid == it.uid) g_lastSelectedUid = -1;
+        }
+        outlinerDirty = true;
+    }
+
     if (outlinerDirty) {
         if (!g_items.empty() && s.sceneSelectedIdx >= (int)g_items.size()) {
             s.sceneSelectedIdx = (int)g_items.size() - 1;
@@ -2390,19 +2768,22 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         g_prevStudioCam = false;
     }
 
-    // 6. Live Selected Item Transform (XYZ Offset Bars + Pitch/Roll/Yaw in RADIANS!) & FX Emitter Sync
+    // 6. Live Selected Item Transform (Ultra-Fine XYZ Offset Bars + Pitch/Roll/Yaw + Blueprint Bone/Col Sync!)
     syncSelectedToUiState(s);
     if (SceneItem* sel = getSelectedItem(s)) {
-        bool posDirty = std::fabs(s.sceneEditOffX - g_lastEditOffX) > 0.005f ||
-                        std::fabs(s.sceneEditOffY - g_lastEditOffY) > 0.005f ||
-                        std::fabs(s.sceneEditOffZ - g_lastEditOffZ) > 0.005f;
-        bool rotDirty = std::fabs(s.sceneEditPitch - g_lastEditPitch) > 0.1f ||
-                        std::fabs(s.sceneEditRoll  - g_lastEditRoll)  > 0.1f ||
-                        std::fabs(s.sceneEditYaw   - g_lastEditYaw)   > 0.1f;
+        bool posDirty = std::fabs(s.sceneEditOffX - g_lastEditOffX) > 0.0005f ||
+                        std::fabs(s.sceneEditOffY - g_lastEditOffY) > 0.0005f ||
+                        std::fabs(s.sceneEditOffZ - g_lastEditOffZ) > 0.0005f;
+        bool rotDirty = std::fabs(s.sceneEditPitch - g_lastEditPitch) > 0.02f ||
+                        std::fabs(s.sceneEditRoll  - g_lastEditRoll)  > 0.02f ||
+                        std::fabs(s.sceneEditYaw   - g_lastEditYaw)   > 0.02f;
         bool flgDirty = (s.sceneEditFrozen != g_lastEditFrozen) || (s.sceneEditInvincible != g_lastEditInvinc);
-        bool uniScaleDirty = (sel->kind != 4) && (std::fabs(s.sceneEditScale - g_lastEditScale) > 0.005f);
-        bool xyScaleDirty  = (sel->kind != 4) && (std::fabs(s.sceneEditScaleXY - g_lastEditScaleXY) > 0.005f);
-        bool zScaleDirty   = (sel->kind != 4) && (std::fabs(s.sceneEditScaleZ - g_lastEditScaleZ) > 0.005f);
+        bool bpAttachDirty = (sel->parentUid > 0) &&
+                             ((s.sceneEditAttachBoneIdx != g_lastEditAttachBone) ||
+                              (s.sceneEditAttachCol != g_lastEditAttachCol));
+        bool uniScaleDirty = (sel->kind != 4 && !sel->fragBroken) && (std::fabs(s.sceneEditScale - g_lastEditScale) > 0.005f);
+        bool xyScaleDirty  = (sel->kind != 4 && !sel->fragBroken) && (std::fabs(s.sceneEditScaleXY - g_lastEditScaleXY) > 0.005f);
+        bool zScaleDirty   = (sel->kind != 4 && !sel->fragBroken) && (std::fabs(s.sceneEditScaleZ - g_lastEditScaleZ) > 0.005f);
         bool scaleDirty    = uniScaleDirty || xyScaleDirty || zScaleDirty;
         if (uniScaleDirty) {
             s.sceneEditScale   = std::clamp(s.sceneEditScale, 0.20f, 5.00f);
@@ -2413,20 +2794,24 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             s.sceneEditScaleZ  = std::clamp(s.sceneEditScaleZ,  0.20f, 5.00f);
             s.sceneEditScale   = (s.sceneEditScaleXY + s.sceneEditScaleZ) * 0.5f;
         }
-        if (sel->parentUid > 0 && (posDirty || rotDirty)) {
-            sel->attachOff = Vec3{ s.sceneEditOffX, s.sceneEditOffY, s.sceneEditOffZ };
-            sel->attachRot = Vec3{ s.sceneEditPitch, s.sceneEditRoll, s.sceneEditYaw };
+        if (sel->parentUid > 0 && (posDirty || rotDirty || bpAttachDirty)) {
+            sel->attachOff       = Vec3{ s.sceneEditOffX, s.sceneEditOffY, s.sceneEditOffZ };
+            sel->attachRot       = Vec3{ s.sceneEditPitch, s.sceneEditRoll, s.sceneEditYaw };
+            sel->attachBoneIdx   = std::clamp(s.sceneEditAttachBoneIdx, 0, 6);
+            sel->attachCollision = s.sceneEditAttachCol;
         }
-        if (posDirty || rotDirty || flgDirty || scaleDirty) {
+        if (posDirty || rotDirty || flgDirty || scaleDirty || bpAttachDirty) {
             if (posDirty || rotDirty || scaleDirty) pushUndoSnapshot(*sel);
-            if (posDirty) {
-                sel->stagedPos = Vec3{
-                    sel->anchorPos.x + s.sceneEditOffX,
-                    sel->anchorPos.y + s.sceneEditOffY,
-                    sel->anchorPos.z + s.sceneEditOffZ
-                };
+            if (sel->parentUid == 0) {
+                if (posDirty) {
+                    sel->stagedPos = Vec3{
+                        sel->anchorPos.x + s.sceneEditOffX,
+                        sel->anchorPos.y + s.sceneEditOffY,
+                        sel->anchorPos.z + s.sceneEditOffZ
+                    };
+                }
+                sel->stagedRot = Vec3{ s.sceneEditPitch, s.sceneEditRoll, s.sceneEditYaw };
             }
-            sel->stagedRot = Vec3{ s.sceneEditPitch, s.sceneEditRoll, s.sceneEditYaw };
             sel->frozen = s.sceneEditFrozen;
             sel->invincible = s.sceneEditInvincible;
             if (scaleDirty) {
@@ -2434,14 +2819,14 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 sel->scaleZ  = s.sceneEditScaleZ;
             }
             if (sel->kind != 4 && !sel->spawnPending && sel->settleTicks == 0 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                if (posDirty || rotDirty) {
+                if (posDirty || rotDirty || bpAttachDirty) {
                     // Always re-apply rotation alongside position so RAGE keeps Pitch/Roll/Yaw exact!
-                    applyEntityTransform(*sel, posDirty, true);
-                } else if (scaleDirty) {
+                    applyEntityTransform(*sel, posDirty || bpAttachDirty, true);
+                } else if (scaleDirty && !sel->fragBroken) {
                     E::rage::setEntityScaleNative(sel->ent, sel->scaleXY, sel->scaleZ, (sel->kind == 1 || sel->kind == 2));
                 }
                 if (flgDirty) {
-                    N::ENTITY::FREEZE_ENTITY_POSITION(sel->ent, sel->frozen);
+                    if (sel->parentUid == 0) N::ENTITY::FREEZE_ENTITY_POSITION(sel->ent, sel->frozen);
                     N::ENTITY::SET_ENTITY_INVINCIBLE(sel->ent, sel->invincible);
                 }
             }
@@ -2456,7 +2841,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             g_lastEditScale   = s.sceneEditScale;
             g_lastEditScaleXY = s.sceneEditScaleXY;
             g_lastEditScaleZ  = s.sceneEditScaleZ;
-            if (flgDirty) rebuildOutlinerLocked();
+            g_lastEditAttachBone = s.sceneEditAttachBoneIdx;
+            g_lastEditAttachCol  = s.sceneEditAttachCol;
+            if (flgDirty || bpAttachDirty) rebuildOutlinerLocked();
         }
         if (sel->kind != 4 && !sel->spawnPending && sel->settleTicks == 0 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
             auto capIt = g_assetCapCache.find(sel->hash32);
@@ -2572,48 +2959,112 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
-    // 7. Async 3D Placement Reticle, 3D World-Space XYZ Gizmo, FX Beacons & Live Outliner Rows
+    // 7. Outliner Blueprint Drag-and-Drop Bridge + Cached Tree-Grouped Outliner + 3D Gizmo
+    if (s.sceneBpDragPending) {
+        s.sceneBpDragPending = false;
+        int srcUid = s.sceneBpDragSrcUid;
+        int dstUid = s.sceneBpDragDstUid;
+        s.sceneBpDragSrcUid = 0;
+        s.sceneBpDragDstUid = 0;
+        if (srcUid > 0) {
+            if (dstUid == 0) {
+                if (SceneItem* src = findItemByUid(srcUid)) {
+                    if (detachItemClean(*src, &s)) {
+                        rebuildOutlinerLocked();
+                        pushToast("Blueprint: Detached " + src->label + " to World Root");
+                    }
+                }
+            } else if (srcUid != dstUid) {
+                std::string msg;
+                attachItemToParent(srcUid, dstUid, s, msg, false);
+                pushToast(msg);
+            }
+        }
+    }
+
     const bool showStudioOverlay = s.sceneWorkspaceOpen || s.sceneStudioCam || !g_items.empty() || spawner::getSceneSpawnQueueCount() > 0;
     snap.sceneActive = showStudioOverlay;
     snap.sceneFrozen = s.sceneFrozen;
     snap.sceneStudioCam = s.sceneStudioCam;
     snap.scenePendingSpawns = spawner::getSceneSpawnQueueCount();
 
-    static const char* kRoleShort[8] = { "Guard","Patrol","AtkPly","A vs B","Flee","Follow","Drive","Dance" };
-    int nAct = 0, nVeh = 0, nPrp = 0, nFx = 0;
-    snap.sceneOutliner.clear();
-    snap.sceneOutliner.reserve(g_items.size());
     Vec3 camPosNow = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
     if (vLenSq(camPosNow) < 0.01f) camPosNow = pPos;
 
-    for (const auto& it : g_items) {
-        if (it.kind == 0) ++nVeh;
-        else if (it.kind == 1 || it.kind == 2) ++nAct;
-        else if (it.kind == 3) ++nPrp;
-        else ++nFx;
+    // Performance Optimization: Refresh Outliner distances & tree grouping every 4 ticks (or immediately on dirty!)
+    const bool refreshOutlinerNow = g_outlinerSnapDirty || (++g_outlinerRefreshTick >= 4) ||
+                                    (g_cachedOutlinerRows.size() != g_items.size());
+    if (refreshOutlinerNow) {
+        g_outlinerSnapDirty = false;
+        g_outlinerRefreshTick = 0;
+        static const char* kRoleShort[8] = { "Guard","Patrol","AtkPly","A vs B","Flee","Follow","Drive","Dance" };
+        int nAct = 0, nVeh = 0, nPrp = 0, nFx = 0;
+        g_cachedOutlinerRows.clear();
+        g_cachedOutlinerRows.reserve(g_items.size());
 
-        SceneOutlinerRow row{};
-        row.uid = it.uid;
-        row.parentUid = it.parentUid;
-        row.kind = it.kind;
-        row.frozen = it.frozen;
-        row.invincible = it.invincible;
-        row.pending = it.spawnPending;
-        Vec3 ip = (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent))
-                ? N::ENTITY::GET_ENTITY_COORDS(it.ent, true) : it.stagedPos;
-        row.dist = vLen(vSub(ip, camPosNow));
-        std::snprintf(row.label, sizeof(row.label), "%s", it.label.c_str());
-        if (it.kind == 1 || it.kind == 2) {
-            std::snprintf(row.roleTag, sizeof(row.roleTag), "%s", kRoleShort[std::clamp(it.roleIdx, 0, 7)]);
-        } else if (it.kind == 4) {
-            std::snprintf(row.roleTag, sizeof(row.roleTag), "%.1fx/%.1fs", it.fxScale, it.fxPulseSec);
+        auto makeRow = [&](int realIdx) -> SceneOutlinerRow {
+            const auto& it = g_items[realIdx];
+            SceneOutlinerRow row{};
+            row.uid = it.uid;
+            row.parentUid = it.parentUid;
+            row.realItemIdx = realIdx;
+            row.kind = it.kind;
+            row.frozen = it.frozen;
+            row.invincible = it.invincible;
+            row.pending = it.spawnPending;
+            row.isBpRoot = it.isBlueprintRoot;
+            row.bpChildCount = countBlueprintChildren(it.uid);
+            row.attachBoneIdx = it.attachBoneIdx;
+            Vec3 ip = (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent))
+                    ? N::ENTITY::GET_ENTITY_COORDS(it.ent, true) : it.stagedPos;
+            row.dist = vLen(vSub(ip, camPosNow));
+            std::snprintf(row.label, sizeof(row.label), "%s", it.label.c_str());
+            if (it.kind == 1 || it.kind == 2) {
+                std::snprintf(row.roleTag, sizeof(row.roleTag), "%s", kRoleShort[std::clamp(it.roleIdx, 0, 7)]);
+            } else if (it.kind == 4) {
+                std::snprintf(row.roleTag, sizeof(row.roleTag), "%.1fx/%.1fs", it.fxScale, it.fxPulseSec);
+            }
+            return row;
+        };
+
+        std::vector<uint8_t> emitted(g_items.size(), 0);
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            const auto& it = g_items[i];
+            if (it.kind == 0) ++nVeh;
+            else if (it.kind == 1 || it.kind == 2) ++nAct;
+            else if (it.kind == 3) ++nPrp;
+            else ++nFx;
         }
-        snap.sceneOutliner.push_back(row);
+        // Emit roots first, immediately followed by their direct Blueprint children (true UE5 hierarchy tree!)
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            if (emitted[i] || g_items[i].parentUid > 0) continue;
+            emitted[i] = 1;
+            int rootUid = g_items[i].uid;
+            g_cachedOutlinerRows.push_back(makeRow(i));
+            for (int c = 0; c < (int)g_items.size(); ++c) {
+                if (!emitted[c] && g_items[c].parentUid == rootUid) {
+                    emitted[c] = 1;
+                    g_cachedOutlinerRows.push_back(makeRow(c));
+                }
+            }
+        }
+        // Fallback: emit any nested grandchildren / orphans so nothing is ever hidden
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            if (!emitted[i]) {
+                emitted[i] = 1;
+                g_cachedOutlinerRows.push_back(makeRow(i));
+            }
+        }
+        g_cachedCounts[0] = nVeh;
+        g_cachedCounts[1] = nAct;
+        g_cachedCounts[2] = nPrp;
+        g_cachedCounts[3] = nFx;
     }
-    snap.sceneActorCount = nAct;
-    snap.sceneVehCount   = nVeh;
-    snap.scenePropCount  = nPrp;
-    snap.sceneFxCount    = nFx;
+    snap.sceneOutliner   = g_cachedOutlinerRows;
+    snap.sceneVehCount   = g_cachedCounts[0];
+    snap.sceneActorCount = g_cachedCounts[1];
+    snap.scenePropCount  = g_cachedCounts[2];
+    snap.sceneFxCount    = g_cachedCounts[3];
     snap.sceneUndoCount  = static_cast<int>(g_undoStack.size());
     snap.sceneRedoCount  = static_cast<int>(g_redoStack.size());
     snap.sceneSeqKeyframeCount = static_cast<int>(g_seqKeyframes.size());
@@ -2708,19 +3159,37 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     snap.sceneCamBookmarksMask = bmMask;
     std::snprintf(snap.sceneName, sizeof(snap.sceneName), "%s", g_sceneName.c_str());
 
+    snap.sceneActiveBpRootUid = g_activeBpRootUid;
+    if (g_activeBpRootUid > 0) {
+        if (const SceneItem* bp = findItemByUid(g_activeBpRootUid)) {
+            std::snprintf(snap.sceneActiveBpLabel, sizeof(snap.sceneActiveBpLabel), "%s", bp->label.c_str());
+        } else {
+            g_activeBpRootUid = 0;
+            snap.sceneActiveBpRootUid = 0;
+            std::snprintf(snap.sceneActiveBpLabel, sizeof(snap.sceneActiveBpLabel), "None");
+        }
+    } else {
+        std::snprintf(snap.sceneActiveBpLabel, sizeof(snap.sceneActiveBpLabel), "None");
+    }
+
     SceneItem* selItem = getSelectedItem(s);
     if (selItem) {
         snap.sceneSelKind = selItem->kind;
+        snap.sceneSelIsBpRoot = selItem->isBlueprintRoot;
+        snap.sceneSelParentUid = selItem->parentUid;
+        snap.sceneSelBpChildCount = countBlueprintChildren(selItem->uid);
         std::snprintf(snap.sceneSelSummary, sizeof(snap.sceneSelSummary), "%s%s",
             selItem->label.c_str(), selItem->frozen ? " [FRZ]" : " [LIVE]");
         if (selItem->parentUid > 0) {
             if (const SceneItem* par = findItemByUid(selItem->parentUid)) {
-                std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "Parent: %s", par->label.c_str());
+                std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "BP Child -> %s", par->label.c_str());
             } else {
-                std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "Parent #%d", selItem->parentUid);
+                std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "BP Child #%d", selItem->parentUid);
             }
+        } else if (selItem->isBlueprintRoot) {
+            std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "BP HEAD (%d attached)", snap.sceneSelBpChildCount);
         } else {
-            std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "None (Root)");
+            std::snprintf(snap.sceneSelParentLabel, sizeof(snap.sceneSelParentLabel), "None (World Root)");
         }
         if (const auto* objInfo = shades::sdata::findObjectByHash(selItem->hash32)) {
             std::snprintf(snap.sceneSelBBoxInfo, sizeof(snap.sceneSelBBoxInfo), "%.1fx%.1fx%.1fm (LOD %.0fm)",
@@ -2796,6 +3265,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     } else {
         snap.sceneSelKind = -1;
+        snap.sceneSelIsBpRoot = false;
+        snap.sceneSelParentUid = 0;
+        snap.sceneSelBpChildCount = 0;
         std::snprintf(snap.sceneSelSummary, sizeof(snap.sceneSelSummary), "None selected");
         snap.sceneSpeechValidCount = 0;
         snap.sceneSpeechCurLabel[0] = '\0';
@@ -2833,7 +3305,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 g_reticleProbeAge = 0;
             }
         }
-        if (g_reticleProbeHandle == 0 && (s.sceneStudioCam || s.sceneWorkspaceOpen) && ++g_reticleCastCooldown >= 10) {
+        if (g_reticleProbeHandle == 0 && (s.sceneStudioCam || s.sceneWorkspaceOpen) && ++g_reticleCastCooldown >= 12) {
             g_reticleCastCooldown = 0;
             Vec3 camPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
             Vec3 fwd = camForwardRad();
@@ -2995,7 +3467,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneNudgeZMinus: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel) { pushToast("Select a scene item first"); return true; }
-            float st = std::clamp(s.sceneEditPosStep, 0.1f, 5.0f);
+            pushUndoSnapshot(*sel);
+            float st = std::clamp(s.sceneEditPosStep, 0.005f, 5.0f);
             Vec3 d{ 0, 0, 0 };
             if (act == ActionId::SceneNudgeXPlus)  d.x =  st;
             if (act == ActionId::SceneNudgeXMinus) d.x = -st;
@@ -3003,16 +3476,27 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (act == ActionId::SceneNudgeYMinus) d.y = -st;
             if (act == ActionId::SceneNudgeZPlus)  d.z =  st;
             if (act == ActionId::SceneNudgeZMinus) d.z = -st;
-            if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
-                sel->stagedPos = vAdd(cur, d);
+            if (sel->parentUid > 0) {
+                sel->attachOff = vAdd(sel->attachOff, d);
+                sel->attachOff.x = std::clamp(sel->attachOff.x, -20.0f, 20.0f);
+                sel->attachOff.y = std::clamp(sel->attachOff.y, -20.0f, 20.0f);
+                sel->attachOff.z = std::clamp(sel->attachOff.z, -10.0f, 25.0f);
                 applyEntityTransform(*sel, true, true);
+                s.sceneEditOffX = sel->attachOff.x;
+                s.sceneEditOffY = sel->attachOff.y;
+                s.sceneEditOffZ = sel->attachOff.z;
             } else {
-                sel->stagedPos = vAdd(sel->stagedPos, d);
+                if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
+                    Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
+                    sel->stagedPos = vAdd(cur, d);
+                    applyEntityTransform(*sel, true, true);
+                } else {
+                    sel->stagedPos = vAdd(sel->stagedPos, d);
+                }
+                s.sceneEditOffX = std::clamp(sel->stagedPos.x - sel->anchorPos.x, -20.0f, 20.0f);
+                s.sceneEditOffY = std::clamp(sel->stagedPos.y - sel->anchorPos.y, -20.0f, 20.0f);
+                s.sceneEditOffZ = std::clamp(sel->stagedPos.z - sel->anchorPos.z, -10.0f, 25.0f);
             }
-            s.sceneEditOffX = std::clamp(sel->stagedPos.x - sel->anchorPos.x, -20.0f, 20.0f);
-            s.sceneEditOffY = std::clamp(sel->stagedPos.y - sel->anchorPos.y, -20.0f, 20.0f);
-            s.sceneEditOffZ = std::clamp(sel->stagedPos.z - sel->anchorPos.z, -10.0f, 25.0f);
             g_lastEditOffX = s.sceneEditOffX; g_lastEditOffY = s.sceneEditOffY; g_lastEditOffZ = s.sceneEditOffZ;
             return true;
         }
@@ -3020,22 +3504,10 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneSnapSelectedGround: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel) { pushToast("Select a scene item first"); return true; }
-            Vec3 cur = (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent))
-                     ? N::ENTITY::GET_ENTITY_COORDS(sel->ent, true) : sel->stagedPos;
-            sel->stagedPos = snapToGround(cur);
-            sel->anchorPos = sel->stagedPos;
-            s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
-            g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
-            if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                if (sel->kind == 1 || sel->kind == 2) {
-                    N::ENTITY::SET_ENTITY_COORDS(sel->ent, sel->stagedPos);
-                } else {
-                    N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(sel->ent, sel->stagedPos);
-                    if (sel->kind == 0) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle(sel->ent));
-                }
-                applyEntityTransform(*sel, false, true);
-            }
-            pushToast("Snapped " + sel->label + " to ground");
+            pushUndoSnapshot(*sel);
+            std::string msg;
+            lowerEntityToGround(*sel, s, msg);
+            pushToast(msg);
             return true;
         }
 
@@ -3087,15 +3559,9 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (g_items[idx].kind != 4 && g_items[idx].ent.valid()) {
                 deleteEntitySafe(g_items[idx].ent);
             }
-            // Detach any children referencing delUid and prune stale undo/redo entries
-            for (auto& ch : g_items) {
-                if (ch.parentUid == delUid) {
-                    if (ch.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(ch.ent)) {
-                        N::ENTITY::DETACH_ENTITY(ch.ent, true, true);
-                    }
-                    ch.parentUid = 0;
-                }
-            }
+            if (g_activeBpRootUid == delUid) g_activeBpRootUid = 0;
+            // Detach any children referencing delUid cleanly at their live world coords
+            detachAllChildrenOf(delUid);
             g_undoStack.erase(std::remove_if(g_undoStack.begin(), g_undoStack.end(),
                 [delUid](const TransformUndoEntry& u) { return u.uid == delUid; }), g_undoStack.end());
             g_redoStack.erase(std::remove_if(g_redoStack.begin(), g_redoStack.end(),
@@ -3268,6 +3734,15 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneRecenterAnchor: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel) { pushToast("Select a scene item first"); return true; }
+            if (sel->parentUid > 0) {
+                pushUndoSnapshot(*sel);
+                sel->attachOff = Vec3{ 0.0f, 0.0f, 0.0f };
+                s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
+                g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
+                applyEntityTransform(*sel, true, true);
+                pushToast("Zeroed Blueprint offset for " + sel->label);
+                return true;
+            }
             if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
                 sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
             }
@@ -3281,7 +3756,9 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneResetRotation: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel) { pushToast("Select a scene item first"); return true; }
-            sel->stagedRot = Vec3{ 0.0f, 0.0f, 0.0f };
+            pushUndoSnapshot(*sel);
+            if (sel->parentUid > 0) sel->attachRot = Vec3{ 0.0f, 0.0f, 0.0f };
+            else                    sel->stagedRot = Vec3{ 0.0f, 0.0f, 0.0f };
             s.sceneEditPitch = s.sceneEditRoll = s.sceneEditYaw = 0.0f;
             g_lastEditPitch = g_lastEditRoll = g_lastEditYaw = 0.0f;
             applyEntityTransform(*sel, false, true);
@@ -3533,20 +4010,22 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             pushToast("Refreshed ShadesScenes\\ directory");
             return true;
 
-        // ---- Scene Studio 2.0 Actions ----
+        // ---- Scene Studio 2.0 / 2.3 Actions ----
         case ActionId::SceneUndo: {
             if (g_undoStack.empty()) { pushToast("Nothing to undo"); return true; }
             TransformUndoEntry e = g_undoStack.back();
             g_undoStack.pop_back();
             if (SceneItem* it = findItemByUid(e.uid)) {
-                g_redoStack.push_back(TransformUndoEntry{ it->uid, it->stagedPos, it->stagedRot, it->anchorPos, it->scaleXY, it->scaleZ });
+                g_redoStack.push_back(TransformUndoEntry{ it->uid, it->stagedPos, it->stagedRot, it->anchorPos, it->attachOff, it->attachRot, it->scaleXY, it->scaleZ });
                 it->stagedPos = e.pos;
                 it->stagedRot = e.rot;
                 it->anchorPos = e.anchor;
+                it->attachOff = e.attachOff;
+                it->attachRot = e.attachRot;
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
                 applyEntityTransform(*it, true, true);
-                if (it->kind != 4 && it->ent.valid()) {
+                if (it->kind != 4 && !it->fragBroken && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
                     E::rage::setEntityScaleNative(it->ent, it->scaleXY, it->scaleZ, (it->kind == 1 || it->kind == 2));
                 }
                 g_lastSelectedUid = -1; // Force UI slider resync
@@ -3559,14 +4038,16 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             TransformUndoEntry e = g_redoStack.back();
             g_redoStack.pop_back();
             if (SceneItem* it = findItemByUid(e.uid)) {
-                g_undoStack.push_back(TransformUndoEntry{ it->uid, it->stagedPos, it->stagedRot, it->anchorPos, it->scaleXY, it->scaleZ });
+                g_undoStack.push_back(TransformUndoEntry{ it->uid, it->stagedPos, it->stagedRot, it->anchorPos, it->attachOff, it->attachRot, it->scaleXY, it->scaleZ });
                 it->stagedPos = e.pos;
                 it->stagedRot = e.rot;
                 it->anchorPos = e.anchor;
+                it->attachOff = e.attachOff;
+                it->attachRot = e.attachRot;
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
                 applyEntityTransform(*it, true, true);
-                if (it->kind != 4 && it->ent.valid()) {
+                if (it->kind != 4 && !it->fragBroken && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
                     E::rage::setEntityScaleNative(it->ent, it->scaleXY, it->scaleZ, (it->kind == 1 || it->kind == 2));
                 }
                 g_lastSelectedUid = -1;
@@ -3577,6 +4058,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneResetScale: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel || sel->kind == 4) { pushToast("Select a placed Car, Prop, NPC, or Animal first"); return true; }
+            if (sel->fragBroken) { pushToast("Repair fragment mesh (Fix Frag) before rescaling"); return true; }
             pushUndoSnapshot(*sel);
             sel->scaleXY = 1.0f;
             sel->scaleZ  = 1.0f;
@@ -3592,65 +4074,165 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             SceneItem* sel = getSelectedItem(s);
             if (!sel || sel->kind == 4) { pushToast("Select a placed entity first"); return true; }
             pushUndoSnapshot(*sel);
-            Vec3 cur = (sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent))
-                     ? N::ENTITY::GET_ENTITY_COORDS(sel->ent, true) : sel->stagedPos;
-            float gz = cur.z;
-            bool gotGz = (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ cur.x, cur.y, cur.z + 6.0f }, 0, &gz) != 0) ||
-                         (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ cur.x, cur.y, cur.z + 45.0f }, 0, &gz) != 0);
-            if (gotGz) {
-                float zOff = 0.0f;
-                if (const auto* info = shades::sdata::findObjectByHash(sel->hash32)) {
-                    zOff = -info->minZ;
-                }
-                sel->stagedPos = Vec3{ cur.x, cur.y, gz + zOff };
-                sel->anchorPos = sel->stagedPos;
-                s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
-                g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
-                applyEntityTransform(*sel, true, true);
-                pushToast("BBox-Snapped " + sel->label + " flush to ground!");
-            } else {
-                pushToast("No ground surface found beneath " + sel->label);
-            }
+            std::string msg;
+            lowerEntityToGround(*sel, s, msg);
+            pushToast(msg);
             return true;
         }
         case ActionId::SceneAttachToSelectedPrev: {
             if (g_items.size() < 2) { pushToast("Place at least 2 entities to attach parent/child"); return true; }
             int idx = std::clamp(s.sceneSelectedIdx, 0, static_cast<int>(g_items.size()) - 1);
-            int parIdx = (idx > 0) ? (idx - 1) : 1;
-            SceneItem& child = g_items[idx];
-            SceneItem& par   = g_items[parIdx];
-            if (child.kind == 4 || par.kind == 4 || !child.ent.valid() || !par.ent.valid()) {
-                pushToast("Both parent & child must be live entities");
-                return true;
+            int childUid = g_items[idx].uid;
+            // Prefer active Blueprint Head if valid & different from child; otherwise previous entity in Outliner!
+            int parUid = 0;
+            if (g_activeBpRootUid > 0 && g_activeBpRootUid != childUid && findItemByUid(g_activeBpRootUid)) {
+                parUid = g_activeBpRootUid;
+            } else {
+                int parIdx = (idx > 0) ? (idx - 1) : 1;
+                parUid = g_items[parIdx].uid;
             }
-            Vec3 cPos = N::ENTITY::GET_ENTITY_COORDS(child.ent, true);
-            Vec3 pPosE = N::ENTITY::GET_ENTITY_COORDS(par.ent, true);
-            child.parentUid = par.uid;
-            child.attachOff = Vec3{ cPos.x - pPosE.x, cPos.y - pPosE.y, cPos.z - pPosE.z };
-            child.attachRot = child.stagedRot;
-            applyEntityTransform(child, true, true);
-            s.sceneEditOffX = std::clamp(child.attachOff.x, -20.0f, 20.0f);
-            s.sceneEditOffY = std::clamp(child.attachOff.y, -20.0f, 20.0f);
-            s.sceneEditOffZ = std::clamp(child.attachOff.z, -10.0f, 25.0f);
-            g_lastEditOffX = s.sceneEditOffX; g_lastEditOffY = s.sceneEditOffY; g_lastEditOffZ = s.sceneEditOffZ;
-            rebuildOutlinerLocked();
-            pushToast("Attached " + child.label + " -> " + par.label);
+            std::string msg;
+            attachItemToParent(childUid, parUid, s, msg, false);
+            pushToast(msg);
             return true;
         }
         case ActionId::SceneDetachParent: {
             SceneItem* sel = getSelectedItem(s);
-            if (!sel || sel->parentUid == 0) { pushToast("Selected entity is not attached"); return true; }
-            if (sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                N::ENTITY::DETACH_ENTITY(sel->ent, true, true);
-                sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
-                sel->anchorPos = sel->stagedPos;
-            }
-            sel->parentUid = 0;
-            sel->attachOff = Vec3{ 0, 0, 0 };
-            s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
-            g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
+            if (!sel || (sel->parentUid == 0 && !sel->attachPending)) { pushToast("Selected entity is not attached"); return true; }
+            detachItemClean(*sel, &s);
             rebuildOutlinerLocked();
-            pushToast("Detached " + sel->label + " to world root");
+            pushToast("Detached " + sel->label + " to World Root");
+            return true;
+        }
+        // ---- Scene Studio 2.3: Experimental Blueprint Mode Actions ----
+        case ActionId::SceneSetBlueprintRoot: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel || sel->kind == 4) { pushToast("Select a live NPC, Vehicle, Animal, or Prop as Blueprint Head"); return true; }
+            if (sel->parentUid > 0) {
+                // Promote attached child to its own root first if user explicitly makes it a BP Head
+                detachItemClean(*sel, &s);
+            }
+            if (g_activeBpRootUid == sel->uid && sel->isBlueprintRoot) {
+                // Keep badge if it still has children; otherwise toggle off cleanly
+                if (countBlueprintChildren(sel->uid) == 0) {
+                    sel->isBlueprintRoot = false;
+                    g_activeBpRootUid = 0;
+                    rebuildOutlinerLocked();
+                    pushToast("Cleared Blueprint Head: " + sel->label);
+                } else {
+                    pushToast("Active BP Head: " + sel->label + " (" + std::to_string(countBlueprintChildren(sel->uid)) + " attached)");
+                }
+            } else {
+                sel->isBlueprintRoot = true;
+                g_activeBpRootUid = sel->uid;
+                s.sceneBlueprintMode = true;
+                rebuildOutlinerLocked();
+                pushToast("Blueprint Head set: " + sel->label + " (drag items onto it or click Attach!)");
+            }
+            return true;
+        }
+        case ActionId::SceneAttachToBlueprintRoot: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel || sel->kind == 4) { pushToast("Select a live entity to attach"); return true; }
+            if (g_activeBpRootUid <= 0 || !findItemByUid(g_activeBpRootUid)) {
+                pushToast("Set a Blueprint Head first (select an NPC/Veh and click Set BP Head)");
+                return true;
+            }
+            if (sel->uid == g_activeBpRootUid) {
+                pushToast("Select a different item to attach onto the Blueprint Head");
+                return true;
+            }
+            std::string msg;
+            attachItemToParent(sel->uid, g_activeBpRootUid, s, msg, false);
+            pushToast(msg);
+            return true;
+        }
+        case ActionId::SceneSnapChildToBone: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel || sel->parentUid == 0) { pushToast("Select an attached Blueprint child first"); return true; }
+            pushUndoSnapshot(*sel);
+            sel->attachOff = Vec3{ 0.0f, 0.0f, 0.0f };
+            sel->attachRot = Vec3{ 0.0f, 0.0f, 0.0f };
+            s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
+            s.sceneEditPitch = s.sceneEditRoll = s.sceneEditYaw = 0.0f;
+            g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
+            g_lastEditPitch = g_lastEditRoll = g_lastEditYaw = 0.0f;
+            applyEntityTransform(*sel, true, true);
+            pushToast("Snapped " + sel->label + " directly onto bone anchor");
+            return true;
+        }
+        case ActionId::SceneCloneBlueprint: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel) { pushToast("Select a Blueprint Head or child first"); return true; }
+            int rootUid = (sel->parentUid > 0) ? sel->parentUid : sel->uid;
+            SceneItem* root = findItemByUid(rootUid);
+            if (!root || root->kind == 4) { pushToast("Blueprint Root must be a live entity"); return true; }
+
+            // Snapshot root + all direct children BEFORE pushing to g_items (prevents vector reallocation invalidation!)
+            struct BpSnap {
+                int kind; uint32_t hash32; std::string label;
+                Vec3 pos; Vec3 rot; bool frz; bool inv;
+                int kit; int anim; int fac; int role; int speech;
+                int boneIdx; bool attachCol; Vec3 aOff; Vec3 aRot;
+                float sxy; float sz;
+            };
+            Vec3 rootLive = (root->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(root->ent))
+                          ? N::ENTITY::GET_ENTITY_COORDS(root->ent, true) : root->stagedPos;
+            BpSnap rSnap{ root->kind, root->hash32, root->label, vAdd(rootLive, Vec3{ 2.2f, 2.2f, 0.0f }),
+                          root->stagedRot, root->frozen, root->invincible,
+                          root->kitIdx, root->animIdx, root->factionIdx, root->roleIdx, root->speechIdx,
+                          0, false, Vec3{}, Vec3{}, root->scaleXY, root->scaleZ };
+            std::vector<BpSnap> chSnaps;
+            for (const auto& it : g_items) {
+                if (it.parentUid == rootUid && it.kind != 4) {
+                    chSnaps.push_back(BpSnap{ it.kind, it.hash32, it.label, rSnap.pos, it.stagedRot,
+                                              it.frozen, it.invincible, it.kitIdx, it.animIdx, it.factionIdx, it.roleIdx, it.speechIdx,
+                                              it.attachBoneIdx, it.attachCollision, it.attachOff, it.attachRot, it.scaleXY, it.scaleZ });
+                }
+            }
+            int newRootUid = queueSceneItem(rSnap.kind, rSnap.hash32, rSnap.label, rSnap.pos, rSnap.rot,
+                                            rSnap.frz, rSnap.inv, rSnap.kit, rSnap.anim, rSnap.fac, rSnap.role, rSnap.speech);
+            if (newRootUid <= 0) { pushToast("Could not queue Blueprint root clone"); return true; }
+            if (SceneItem* nr = findItemByUid(newRootUid)) {
+                nr->isBlueprintRoot = true;
+                nr->scaleXY = rSnap.sxy;
+                nr->scaleZ  = rSnap.sz;
+            }
+            int clonedChildren = 0;
+            for (const auto& cs : chSnaps) {
+                int cUid = queueSceneItem(cs.kind, cs.hash32, cs.label, rSnap.pos, cs.rot,
+                                          cs.frz, cs.inv, cs.kit, cs.anim, cs.fac, cs.role, cs.speech);
+                if (cUid > 0) {
+                    if (SceneItem* nc = findItemByUid(cUid)) {
+                        nc->parentUid       = newRootUid;
+                        nc->attachBoneIdx   = cs.boneIdx;
+                        nc->attachCollision = cs.attachCol;
+                        nc->attachOff       = cs.aOff;
+                        nc->attachRot       = cs.aRot;
+                        nc->attachPending   = true;
+                        nc->scaleXY         = cs.sxy;
+                        nc->scaleZ          = cs.sz;
+                    }
+                    ++clonedChildren;
+                }
+            }
+            g_activeBpRootUid = newRootUid;
+            for (int i = 0; i < (int)g_items.size(); ++i) {
+                if (g_items[i].uid == newRootUid) { s.sceneSelectedIdx = i; break; }
+            }
+            g_lastSelectedUid = -1;
+            rebuildOutlinerLocked();
+            pushToast("Cloned Blueprint: " + rSnap.label + " + " + std::to_string(clonedChildren) + " child(ren)");
+            return true;
+        }
+        case ActionId::SceneDetachAllChildren: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel) { pushToast("Select a Blueprint Head first"); return true; }
+            int cnt = countBlueprintChildren(sel->uid);
+            if (cnt == 0) { pushToast(sel->label + " has no attached children"); return true; }
+            detachAllChildrenOf(sel->uid);
+            rebuildOutlinerLocked();
+            pushToast("Detached " + std::to_string(cnt) + " child(ren) from " + sel->label);
             return true;
         }
         case ActionId::SceneSeqAddKeyframe: {
@@ -3796,6 +4378,15 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast(sel->label + " is not a breakable fragment prop");
                 return true;
             }
+            // CRASH FIX: Unfreeze & detach before shattering fragInst so RAGE physics doesn't corrupt frozen/attached bounds!
+            if (sel->parentUid > 0) detachItemClean(*sel, &s);
+            if (sel->frozen) {
+                sel->frozen = false;
+                s.sceneEditFrozen = false;
+                g_lastEditFrozen = false;
+                N::ENTITY::FREEZE_ENTITY_POSITION(sel->ent, false);
+            }
+            sel->fragBroken = true;
             X::breakAllObjectFragmentBones(sel->ent);
             pushToast("Shattered fragment bones on " + sel->label);
             return true;
@@ -3811,6 +4402,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast(sel->label + " is not a fragment prop");
                 return true;
             }
+            sel->fragBroken = false;
             X::fixObjectFragment(sel->ent);
             pushToast("Repaired fragment mesh on " + sel->label);
             return true;
@@ -3836,7 +4428,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 X::setEntityHasGravity(sel->ent, true);
                 if (sel->kind == 3) X::setObjectKickable(sel->ent, false);
             }
-            if ((caps.capMask & (1u << 2)) && sel->kind == 3) X::fixObjectFragment(sel->ent);
+            if ((caps.capMask & (1u << 2)) && sel->kind == 3) { sel->fragBroken = false; X::fixObjectFragment(sel->ent); }
             X::setEntityLodDist(sel->ent, 300);
             g_lastSelectedUid = -1;
             syncSelectedToUiState(s);
@@ -4150,6 +4742,21 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             int uid = queueSceneItem(3, objHash, objName, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, s.scenePlaceFrozen, s.scenePlaceInvincible);
             if (uid > 0) {
+                if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
+                    if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {
+                        if (par->kind != 4 && par->uid != uid) {
+                            if (SceneItem* ch = findItemByUid(uid)) {
+                                ch->parentUid = par->uid;
+                                ch->attachBoneIdx = 0;
+                                ch->attachCollision = false;
+                                ch->attachOff = Vec3{ 0.0f, 0.0f, 0.0f };
+                                ch->attachRot = Vec3{ 0.0f, 0.0f, 0.0f };
+                                ch->attachPending = true;
+                                par->isBlueprintRoot = true;
+                            }
+                        }
+                    }
+                }
                 s.sceneSelectedIdx = std::max(0, static_cast<int>(g_items.size()) - 1);
                 g_lastSelectedUid = -1;
                 rebuildOutlinerLocked();

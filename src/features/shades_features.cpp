@@ -5049,6 +5049,9 @@ void tickFeatures() {
     const int   prevEditVSec  = s.sceneEditVehSecIdx;
     const int   prevEditVNeoI = s.sceneEditVehNeonIdx;
     const int   prevActScen   = s.sceneActorScenIdx;
+    const int   prevAttachBn  = s.sceneEditAttachBoneIdx;
+    const bool  prevAttachCol = s.sceneEditAttachCol;
+    const bool  hadBpDrag     = s.sceneBpDragPending;
     const bool hadSceneVpClick = s.sceneViewportClickPending;
     const float prevDragDX    = s.sceneDragDeltaX;
     const float prevDragDY    = s.sceneDragDeltaY;
@@ -5076,12 +5079,12 @@ void tickFeatures() {
                               (s.sceneFrozen != prevStudioFrozen) ||
                               (std::fabs(s.scenePlaceHeading - prevPlaceHead) > 0.01f) ||
                               (std::fabs(s.sceneReticleDist - prevRetDist) > 0.01f) ||
-                              (std::fabs(s.sceneEditOffX - prevEditOffX) > 0.005f) ||
-                              (std::fabs(s.sceneEditOffY - prevEditOffY) > 0.005f) ||
-                              (std::fabs(s.sceneEditOffZ - prevEditOffZ) > 0.005f) ||
-                              (std::fabs(s.sceneEditPitch - prevEditPitch) > 0.01f) ||
-                              (std::fabs(s.sceneEditRoll - prevEditRoll) > 0.01f) ||
-                              (std::fabs(s.sceneEditYaw - prevEditYaw) > 0.01f) ||
+                              (std::fabs(s.sceneEditOffX - prevEditOffX) > 0.0005f) ||
+                              (std::fabs(s.sceneEditOffY - prevEditOffY) > 0.0005f) ||
+                              (std::fabs(s.sceneEditOffZ - prevEditOffZ) > 0.0005f) ||
+                              (std::fabs(s.sceneEditPitch - prevEditPitch) > 0.005f) ||
+                              (std::fabs(s.sceneEditRoll - prevEditRoll) > 0.005f) ||
+                              (std::fabs(s.sceneEditYaw - prevEditYaw) > 0.005f) ||
                               (std::fabs(s.sceneEditScale - prevEditSc) > 0.005f) ||
                               (std::fabs(s.sceneEditScaleXY - prevEditScXY) > 0.005f) ||
                               (std::fabs(s.sceneEditScaleZ - prevEditScZ) > 0.005f) ||
@@ -5104,7 +5107,9 @@ void tickFeatures() {
                               (s.sceneEditVehSecIdx != prevEditVSec) ||
                               (s.sceneEditVehNeonIdx != prevEditVNeoI) ||
                               (s.sceneActorScenIdx != prevActScen) ||
-                              hadSceneVpClick || hadSceneDrag;
+                              (s.sceneEditAttachBoneIdx != prevAttachBn) ||
+                              (s.sceneEditAttachCol != prevAttachCol) ||
+                              hadBpDrag || hadSceneVpClick || hadSceneDrag;
 
     // ---- Phase 7: Arthur Morgan & Horse (Experimental) ----
     static bool s_arthurInitDone = false;
@@ -5280,6 +5285,11 @@ void tickFeatures() {
         if (hadSceneVpClick) {
             g_state.sceneViewportClickPending = false;
         }
+        if (hadBpDrag) {
+            g_state.sceneBpDragPending = false;
+            g_state.sceneBpDragSrcUid = 0;
+            g_state.sceneBpDragDstUid = 0;
+        }
         if (hadSceneDrag) {
             g_state.sceneDragDeltaX -= prevDragDX;
             g_state.sceneDragDeltaY -= prevDragDY;
@@ -5332,6 +5342,8 @@ void tickFeatures() {
             g_state.sceneActorFactionIdx = s.sceneActorFactionIdx;
             g_state.sceneActorRoleIdx = s.sceneActorRoleIdx;
             g_state.sceneActorSpeechIdx = s.sceneActorSpeechIdx;
+            g_state.sceneEditAttachBoneIdx = s.sceneEditAttachBoneIdx;
+            g_state.sceneEditAttachCol = s.sceneEditAttachCol;
         }
         if (g_syncBodyToState) {
             g_syncBodyToState = false;

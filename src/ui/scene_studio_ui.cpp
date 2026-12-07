@@ -208,15 +208,34 @@ static bool ddContainsCI(const std::string& hay, const char* needle) {
     return false;
 }
 static int   g_gizmoMode = 0;        // 0=Translate, 1=Rotate
-static int   g_posSnapIdx = 0;       // 0=0.1m, 1=0.5m, 2=1.0m, 3=2.0m
-static int   g_rotSnapIdx = 0;       // 0=2 deg, 1=5 deg, 2=15 deg, 3=45 deg
+static int   g_posSnapIdx = 4;       // 0=0.005m, 1=0.01m, 2=0.025m, 3=0.05m, 4=0.10m, 5=0.25m, 6=0.50m, 7=1.00m
+static int   g_rotSnapIdx = 3;       // 0=0.25d, 1=0.5d, 2=1d, 3=2d, 4=5d, 5=15d, 6=45d
 static int   g_camSpdIdx = 1;        // 0=8, 1=18, 2=35, 3=60 m/s
 static int   g_slowMoIdx = 0;        // 0=1.0x, 1=0.5x, 2=0.25x, 3=0.1x
 
-static const float kPosSnaps[4]     = { 0.1f, 0.5f, 1.0f, 2.0f };
-static const float kRotSnaps[4]     = { 2.0f, 5.0f, 15.0f, 45.0f };
-static const float kCamSpeeds[4]    = { 8.0f, 18.0f, 35.0f, 60.0f };
-static const float kSlowMoPresets[4]= { 1.0f, 0.5f, 0.25f, 0.1f };
+static constexpr int kNumPosSnaps = 8;
+static constexpr int kNumRotSnaps = 7;
+static const float kPosSnaps[kNumPosSnaps] = { 0.005f, 0.01f, 0.025f, 0.05f, 0.10f, 0.25f, 0.50f, 1.00f };
+static const float kRotSnaps[kNumRotSnaps] = { 0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 15.0f, 45.0f };
+static const float kCamSpeeds[4]           = { 8.0f, 18.0f, 35.0f, 60.0f };
+static const float kSlowMoPresets[4]       = { 1.0f, 0.5f, 0.25f, 0.1f };
+
+static const char* kPosSnapChipLabels[kNumPosSnaps] = {
+    "5mm", "1cm", "2.5cm", "5cm", "0.1m", "0.25m", "0.5m", "1.0m"
+};
+static const char* kBpBoneShort[7] = {
+    "Root", "Head", "RHand", "LHand", "Pelvis", "Spine", "Feet"
+};
+
+// Experimental Blueprint Mode: Outliner Drag-and-Drop Attach State
+static bool  g_outDragArmed   = false;
+static bool  g_outDragging    = false;
+static int   g_outDragSrcUid  = 0;
+static char  g_outDragSrcLbl[48]{};
+static float g_outDragStartX  = 0.0f;
+static float g_outDragStartY  = 0.0f;
+static int   g_outDropDstUid  = -1; // -1=none, 0=Detach header, >0=target parent UID
+static char  g_outDropDstLbl[48]{};
 
 static const char* kScenarioMeta[12] = {
     "3 VEH | 8 NPC | 2 PRP | 1 FX",
@@ -388,23 +407,27 @@ static bool ueDropdownBox(const NodDrawApi* d, float x, float y, float w, float 
     return (clicked && hov) || (focused && navAccept);
 }
 
-// UE5 Color-Coded Axis Scrub Slider Bar (Red X / Green Y / Blue Z left bar + smooth fill + value!)
+// UE5 Color-Coded Axis Scrub Slider Bar (Red X / Green Y / Blue Z + micro [-] [+] precision steppers!)
 static void ueAxisSlider(const NodDrawApi* d, float x, float y, float w, float h, float sc,
                          const char* axisChar, NodColor axisCol, float* valPtr,
                          float minV, float maxV, float step, float fastStep, const char* fmt,
                          bool focused, bool hasPtr, float mx, float my, bool clicked, bool inClip,
-                         bool navLeft, bool navRight, bool navFast)
+                         bool navLeft, bool navRight, bool navFast, bool showMicroSteppers = false)
 {
     if (!valPtr) return;
     bool hov = inClip && hasPtr && hitRect(mx, my, x, y, w, h);
     bool dragging = (g_dragSlider == valPtr);
 
-    const float tagW = 16.0f * sc;
-    const float valW = 46.0f * sc;
-    const float barX = x + tagW + 3.0f * sc;
-    const float barW = std::max(36.0f * sc, w - tagW - valW - 8.0f * sc);
-    const float barH = h - 4.0f * sc;
-    const float barY = y + 2.0f * sc;
+    const float tagW  = 16.0f * sc;
+    const float stpW  = showMicroSteppers ? (14.0f * sc) : 0.0f;
+    const float stpGap = showMicroSteppers ? (2.0f * sc) : 0.0f;
+    const float valW  = showMicroSteppers ? (50.0f * sc) : (46.0f * sc);
+    const float barH  = h - 4.0f * sc;
+    const float barY  = y + 2.0f * sc;
+    const float minusX = x + tagW + 2.0f * sc;
+    const float barX  = showMicroSteppers ? (minusX + stpW + stpGap) : (x + tagW + 3.0f * sc);
+    const float plusX = x + w - valW - stpW - 2.0f * sc;
+    const float barW  = std::max(28.0f * sc, (showMicroSteppers ? (plusX - stpGap - barX) : (w - tagW - valW - 8.0f * sc)));
 
     // Row focus backdrop
     if (focused || dragging) {
@@ -414,6 +437,28 @@ static void ueAxisSlider(const NodDrawApi* d, float x, float y, float w, float h
     // Left UE5 colored axis block ([X] / [Y] / [Z])
     d->fillRect(d->user, x, barY, tagW, barH, axisCol, 2.5f * sc);
     drawTextCenter(d, x + tagW * 0.5f, barY + (barH - 9.0f * sc) * 0.5f, 8.8f * sc, kUeText, axisChar);
+
+    // Optional micro [-] and [+] exact-step precision buttons (steps by exact grid snap, e.g. 5mm / 0.25 deg!)
+    bool hitStepper = false;
+    if (showMicroSteppers) {
+        bool hovM = inClip && hasPtr && hitRect(mx, my, minusX, barY, stpW, barH);
+        bool hovP = inClip && hasPtr && hitRect(mx, my, plusX,  barY, stpW, barH);
+        d->fillRect(d->user, minusX, barY, stpW, barH, hovM ? kUeRaisedHi : kUeRaised, 2.0f * sc);
+        d->strokeRect(d->user, minusX, barY, stpW, barH, hovM ? kUeBlueHi : kUeBorder, 1.0f, 2.0f * sc);
+        drawTextCenter(d, minusX + stpW * 0.5f, barY + (barH - 9.2f * sc) * 0.5f, 9.2f * sc, hovM ? kUeText : kUeMuted, "-");
+        d->fillRect(d->user, plusX, barY, stpW, barH, hovP ? kUeRaisedHi : kUeRaised, 2.0f * sc);
+        d->strokeRect(d->user, plusX, barY, stpW, barH, hovP ? kUeBlueHi : kUeBorder, 1.0f, 2.0f * sc);
+        drawTextCenter(d, plusX + stpW * 0.5f, barY + (barH - 9.2f * sc) * 0.5f, 9.2f * sc, hovP ? kUeText : kUeMuted, "+");
+        if (clicked && hovM) {
+            float dlt = navFast ? fastStep : step;
+            *valPtr = std::clamp(std::round((*valPtr - dlt) / step) * step, minV, maxV);
+            hitStepper = true;
+        } else if (clicked && hovP) {
+            float dlt = navFast ? fastStep : step;
+            *valPtr = std::clamp(std::round((*valPtr + dlt) / step) * step, minV, maxV);
+            hitStepper = true;
+        }
+    }
 
     // Inset dark slider track
     d->fillRect(d->user, barX, barY, barW, barH, kUeInput, 2.5f * sc);
@@ -439,7 +484,7 @@ static void ueAxisSlider(const NodDrawApi* d, float x, float y, float w, float h
     // Right exact value readout
     char vBuf[28]{};
     std::snprintf(vBuf, sizeof(vBuf), fmt, *valPtr);
-    drawTextRight(d, x + w - 2.0f * sc, barY + (barH - 9.2f * sc) * 0.5f, 9.0f * sc, (focused || dragging) ? kUeBlueHi : kUeText, vBuf);
+    drawTextRight(d, x + w - 2.0f * sc, barY + (barH - 9.0f * sc) * 0.5f, 8.6f * sc, (focused || dragging) ? kUeBlueHi : kUeText, vBuf);
 
     // Controller / Keyboard scrub
     if (focused) {
@@ -447,8 +492,8 @@ static void ueAxisSlider(const NodDrawApi* d, float x, float y, float w, float h
         if (navLeft)  *valPtr = std::clamp(*valPtr - dlt, minV, maxV);
         if (navRight) *valPtr = std::clamp(*valPtr + dlt, minV, maxV);
     }
-    // Mouse click / start continuous drag
-    if (clicked && hov && mx >= barX - 4.0f * sc && mx <= barX + barW + 4.0f * sc) {
+    // Mouse click / start continuous drag on slider bar
+    if (!hitStepper && clicked && hov && mx >= barX - 2.0f * sc && mx <= barX + barW + 2.0f * sc) {
         g_dragSlider = valPtr;
         g_dragBarX   = barX;
         g_dragBarW   = barW;
@@ -838,8 +883,8 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
     const bool navFast   = (in->navFast != 0);
 
     // Keep dropdown-driven snap/speed/slow-mo state synced with g_state
-    g_posSnapIdx = std::clamp(g_posSnapIdx, 0, 3);
-    g_rotSnapIdx = std::clamp(g_rotSnapIdx, 0, 3);
+    g_posSnapIdx = std::clamp(g_posSnapIdx, 0, kNumPosSnaps - 1);
+    g_rotSnapIdx = std::clamp(g_rotSnapIdx, 0, kNumRotSnaps - 1);
     g_camSpdIdx  = std::clamp(g_camSpdIdx,  0, 3);
     g_slowMoIdx  = std::clamp(g_slowMoIdx,  0, 3);
     s.sceneEditPosStep    = kPosSnaps[g_posSnapIdx];
@@ -918,9 +963,9 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
         }
         float editX = mx0;
         if (menuBarBtn("Edit v", 42.0f * sc, zTop && g_topFocus == 1, 9002)) {
-            openActionDropdown(9002, editX, menuBarH, 196.0f * sc, 0.0f,
-                { "Undo Transform (Ctrl+Z)", "Redo Transform (Ctrl+Y)", "Duplicate Selected (Ctrl+D)", "BBox Snap to Ground", "Attach to Prev Entity", "Detach From Parent", "Focus Camera on Selected", "Zero XYZ Anchor", "Reset Rotation (0 deg)", "Delete Selected" },
-                { ActionId::SceneUndo, ActionId::SceneRedo, ActionId::SceneCloneSelected, ActionId::SceneSnapBBoxGround, ActionId::SceneAttachToSelectedPrev, ActionId::SceneDetachParent, ActionId::SceneTpToSelected, ActionId::SceneRecenterAnchor, ActionId::SceneResetRotation, ActionId::SceneDeleteSelected });
+            openActionDropdown(9002, editX, menuBarH, 210.0f * sc, 0.0f,
+                { "Undo Transform (Ctrl+Z)", "Redo Transform (Ctrl+Y)", "Duplicate Selected (Ctrl+D)", "Lower / Snap to Ground", "Set Blueprint Head (EXP)", "Attach to Blueprint Head", "Duplicate Entire Blueprint", "Detach From Parent", "Focus Camera on Selected", "Zero XYZ Anchor", "Reset Rotation (0 deg)", "Delete Selected" },
+                { ActionId::SceneUndo, ActionId::SceneRedo, ActionId::SceneCloneSelected, ActionId::SceneSnapSelectedGround, ActionId::SceneSetBlueprintRoot, ActionId::SceneAttachToBlueprintRoot, ActionId::SceneCloneBlueprint, ActionId::SceneDetachParent, ActionId::SceneTpToSelected, ActionId::SceneRecenterAnchor, ActionId::SceneResetRotation, ActionId::SceneDeleteSelected });
         }
         float actX = mx0;
         if (menuBarBtn("Actor v", 48.0f * sc, zTop && g_topFocus == 2, 9003)) {
@@ -1094,6 +1139,10 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
         if (ueButton(d, sx, seqY, 92.0f * sc, ph, sc, s.sceneDisableIdleCam ? "NoIdleCam: ON" : "NoIdleCam: OFF", kUeGreen, false, s.sceneDisableIdleCam, !ddOpen && hasPtr, mx, my, clicked, false)) {
             s.sceneDisableIdleCam = !s.sceneDisableIdleCam;
         }
+        sx += 96.0f * sc;
+        if (ueButton(d, sx, seqY, 92.0f * sc, ph, sc, s.sceneBlueprintMode ? "BP Mode: ON" : "BP Mode (EXP)", kUeViolet, false, s.sceneBlueprintMode, !ddOpen && hasPtr, mx, my, clicked, false)) {
+            s.sceneBlueprintMode = !s.sceneBlueprintMode;
+        }
 
         // Interactive 3D Viewport Gizmo Drag & Click-to-Select (open center viewport below pill strips)
         const float openVpY = seqY + ph + 6.0f * sc;
@@ -1129,13 +1178,15 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                 float dmy = my - g_gizmoPrevMy;
                 g_gizmoPrevMx = mx;
                 g_gizmoPrevMy = my;
+                const bool fineMod = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) || (kPosSnaps[g_posSnapIdx] <= 0.025f);
                 if (g_gizmoMode == 1) {
-                    s.sceneDragRotYaw += dmx * 0.45f;
+                    s.sceneDragRotYaw += dmx * (fineMod ? 0.12f : 0.45f);
                 } else {
                     float ax = tips[g_gizmoDragAxis][0] - ox;
                     float ay = tips[g_gizmoDragAxis][1] - oy;
                     float alen = std::max(12.0f, std::sqrt(ax * ax + ay * ay));
-                    float proj = (dmx * (ax / alen) + dmy * (ay / alen)) * 0.025f;
+                    float sens = fineMod ? 0.006f : 0.025f;
+                    float proj = (dmx * (ax / alen) + dmy * (ay / alen)) * sens;
                     if (g_gizmoDragAxis == 0) s.sceneDragDeltaX += proj;
                     else if (g_gizmoDragAxis == 1) s.sceneDragDeltaY += proj;
                     else s.sceneDragDeltaZ += proj;
@@ -1148,7 +1199,7 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
         }
 
         // Top-Right Viewport Gizmo & Real UE5 Snap Dropdowns (Move | Rot | Grid v | Rot v | Speed v)
-        const float gizW = 282.0f * sc;
+        const float gizW = 290.0f * sc;
         float gx = vpW - gizW - 8.0f * sc;
         if (gx > vx + 80.0f * sc) {
             if (ueButton(d, gx, vTop, 40.0f * sc, ph, sc, "Move", kUeBlue, false, g_gizmoMode == 0, !ddOpen && hasPtr, mx, my, clicked, false)) g_gizmoMode = 0;
@@ -1156,19 +1207,27 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
             if (ueButton(d, gx, vTop, 34.0f * sc, ph, sc, "Rot",  kUeBlue, false, g_gizmoMode == 1, !ddOpen && hasPtr, mx, my, clicked, false)) g_gizmoMode = 1;
             gx += 38.0f * sc;
 
-            static const std::vector<const char*> kPosOpts = { "0.1m Precision", "0.5m Fine", "1.0m Standard", "2.0m Coarse" };
-            char psBuf[20]; std::snprintf(psBuf, sizeof(psBuf), "Grid %.1fm", kPosSnaps[g_posSnapIdx]);
-            if (ueDropdownBox(d, gx, vTop, 68.0f * sc, ph, sc, psBuf, 9011, false, !ddOpen && hasPtr, mx, my, clicked, false, nullptr, 0, false, false)) {
-                openIntDropdownC(9011, gx, vTop, 136.0f * sc, ph, &g_posSnapIdx, kPosOpts);
+            static const std::vector<const char*> kPosOpts = {
+                "0.005m (5mm Ultra)", "0.01m (1cm Micro)", "0.025m (2.5cm)", "0.05m (5cm Fine)",
+                "0.10m (10cm Std)",   "0.25m (25cm)",      "0.50m (50cm)",   "1.00m (1m Coarse)"
+            };
+            char psBuf[24]; std::snprintf(psBuf, sizeof(psBuf), "Grid %s", kPosSnapChipLabels[g_posSnapIdx]);
+            if (ueDropdownBox(d, gx, vTop, 74.0f * sc, ph, sc, psBuf, 9011, false, !ddOpen && hasPtr, mx, my, clicked, false, nullptr, 0, false, false)) {
+                openIntDropdownC(9011, gx, vTop, 152.0f * sc, ph, &g_posSnapIdx, kPosOpts);
             }
-            gx += 72.0f * sc;
+            gx += 78.0f * sc;
 
-            static const std::vector<const char*> kRotOpts = { "2 deg Precision", "5 deg Fine", "15 deg Standard", "45 deg Quarter" };
-            char rsBuf[20]; std::snprintf(rsBuf, sizeof(rsBuf), "Rot %.0fd", kRotSnaps[g_rotSnapIdx]);
-            if (ueDropdownBox(d, gx, vTop, 62.0f * sc, ph, sc, rsBuf, 9012, false, !ddOpen && hasPtr, mx, my, clicked, false, nullptr, 0, false, false)) {
-                openIntDropdownC(9012, gx, vTop, 136.0f * sc, ph, &g_rotSnapIdx, kRotOpts);
+            static const std::vector<const char*> kRotOpts = {
+                "0.25 deg Ultra", "0.5 deg Micro", "1 deg Fine", "2 deg Precision",
+                "5 deg Standard", "15 deg Snap",   "45 deg Quarter"
+            };
+            char rsBuf[22];
+            if (kRotSnaps[g_rotSnapIdx] < 1.0f) std::snprintf(rsBuf, sizeof(rsBuf), "Rot %.2gd", kRotSnaps[g_rotSnapIdx]);
+            else std::snprintf(rsBuf, sizeof(rsBuf), "Rot %.0fd", kRotSnaps[g_rotSnapIdx]);
+            if (ueDropdownBox(d, gx, vTop, 64.0f * sc, ph, sc, rsBuf, 9012, false, !ddOpen && hasPtr, mx, my, clicked, false, nullptr, 0, false, false)) {
+                openIntDropdownC(9012, gx, vTop, 140.0f * sc, ph, &g_rotSnapIdx, kRotOpts);
             }
-            gx += 66.0f * sc;
+            gx += 68.0f * sc;
 
             static const std::vector<const char*> kSpdOpts = { "8 m/s Slow", "18 m/s Normal", "35 m/s Fast", "60 m/s Turbo" };
             char csBuf[18]; std::snprintf(csBuf, sizeof(csBuf), "%.0fm/s", kCamSpeeds[g_camSpdIdx]);
@@ -1534,37 +1593,87 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
         d->fillRect(d->user, rx + 1.0f, ry, oTabW, 2.0f * sc, zOut ? kUeBlueHi : kUeBlue, 0.0f);
         drawTextCenter(d, rx + 1.0f + oTabW * 0.5f, ry + 6.0f * sc, 9.5f * sc, kUeText, "Outliner");
 
-        // Quick 5-Button Actor Strip in Outliner Header: Pick | Focus | Dup | Floor | Del
+        // Quick 5-Button Actor Strip in Outliner Header: Pick | Focus | Dup | Ground | Del
         const float qx0 = rx + oTabW + 6.0f * sc;
         const float qAvail = rw - oTabW - 12.0f * sc;
         const float qbW = (qAvail - 4.0f * 2.5f * sc) / 5.0f;
         const float qbY = ry + 3.0f * sc, qbH = tabH - 6.0f * sc;
-        if (ueButton(d, qx0 + 0 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Pick",  kUeBlue,   false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneSelectAimed);
-        if (ueButton(d, qx0 + 1 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Focus", kUeViolet, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneTpToSelected);
-        if (ueButton(d, qx0 + 2 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Dup",   kUeGreen,  false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneCloneSelected);
-        if (ueButton(d, qx0 + 3 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Floor", kUeOrange, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneSnapSelectedGround);
-        if (ueButton(d, qx0 + 4 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Del",   kUeRed,    false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneDeleteSelected);
+        if (ueButton(d, qx0 + 0 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Pick",   kUeBlue,   false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneSelectAimed);
+        if (ueButton(d, qx0 + 1 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Focus",  kUeViolet, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneTpToSelected);
+        if (ueButton(d, qx0 + 2 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Dup",    kUeGreen,  false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneCloneSelected);
+        if (ueButton(d, qx0 + 3 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Ground", kUeOrange, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneSnapSelectedGround);
+        if (ueButton(d, qx0 + 4 * (qbW + 2.5f * sc), qbY, qbW, qbH, sc, "Del",    kUeRed,    false, false, !ddOpen && hasPtr, mx, my, clicked, false)) g_pendingActions.push_back(ActionId::SceneDeleteSelected);
 
-        // UE5 Outliner Column Header ("Item Label" | "Type" | "State")
-        const float colY = ry + tabH;
+        // Experimental Blueprint Mode Bar (shown when BP Mode ON or a Blueprint Head is active!)
+        const bool showBpBar = s.sceneBlueprintMode || (hud.sceneActiveBpRootUid > 0);
+        const float bpBarY = ry + tabH;
+        const float bpBarH = showBpBar ? (21.0f * sc) : 0.0f;
+        if (showBpBar) {
+            d->fillRect(d->user, rx + 1.0f, bpBarY, rw - 1.0f, bpBarH, rgba(0.135f, 0.110f, 0.185f, 0.96f), 0.0f);
+            d->drawLine(d->user, rx + 1.0f, bpBarY + bpBarH - 1.0f, rx + rw, bpBarY + bpBarH - 1.0f, 1.0f, withA(kUeViolet, 0.55f));
+            const float bby = bpBarY + 2.5f * sc, bbh = bpBarH - 5.0f * sc;
+            float bx = rx + 6.0f * sc;
+            char bpHeadTxt[44];
+            std::snprintf(bpHeadTxt, sizeof(bpHeadTxt), "BP:%s", hud.sceneActiveBpRootUid > 0 ? hud.sceneActiveBpLabel : "None");
+            float lblW = std::max(46.0f * sc, rw - 196.0f * sc);
+            drawTextFit(d, bx, bpBarY + 5.5f * sc, lblW, 8.2f * sc, kUeViolet, bpHeadTxt);
+            float btnX = rx + rw - 186.0f * sc;
+            if (ueButton(d, btnX, bby, 44.0f * sc, bbh, sc, "Head", kUeViolet, false, hud.sceneSelIsBpRoot, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneSetBlueprintRoot);
+            }
+            btnX += 46.0f * sc;
+            if (ueButton(d, btnX, bby, 46.0f * sc, bbh, sc, "+Attach", kUeBlue, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneAttachToBlueprintRoot);
+            }
+            btnX += 48.0f * sc;
+            if (ueButton(d, btnX, bby, 42.0f * sc, bbh, sc, "DupBP", kUeGreen, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneCloneBlueprint);
+            }
+            btnX += 44.0f * sc;
+            if (ueButton(d, btnX, bby, 44.0f * sc, bbh, sc, s.sceneBpAutoAttachPlace ? "Auto:ON" : "Auto", kUeOrange, false, s.sceneBpAutoAttachPlace, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                s.sceneBpAutoAttachPlace = !s.sceneBpAutoAttachPlace;
+            }
+        }
+
+        // UE5 Outliner Column Header (also acts as "Drop here to Detach" target during Blueprint Drag!)
+        const float colY = bpBarY + bpBarH;
         const float colH = 18.0f * sc;
-        d->fillRect(d->user, rx + 1.0f, colY, rw - 1.0f, colH, kUePanelLo, 0.0f);
-        d->drawLine(d->user, rx + 1.0f, colY + colH - 1.0f, rx + rw, colY + colH - 1.0f, 1.0f, kUeSeam);
-        d->drawText(d->user, rx + 10.0f * sc, colY + 4.0f * sc, 8.5f * sc, kUeMuted, "Item Label");
-        drawTextRight(d, rx + rw - 54.0f * sc, colY + 4.0f * sc, 8.5f * sc, kUeMuted, "Type");
-        drawTextRight(d, rx + rw - 10.0f * sc, colY + 4.0f * sc, 8.5f * sc, kUeMuted, "State");
+        const bool hovDetachHdr = g_outDragging && hasPtr && hitRect(mx, my, rx + 1.0f, colY, rw - 2.0f, colH);
+        if (hovDetachHdr) {
+            g_outDropDstUid = 0;
+            std::snprintf(g_outDropDstLbl, sizeof(g_outDropDstLbl), "World Root (Detach)");
+        }
+        d->fillRect(d->user, rx + 1.0f, colY, rw - 1.0f, colH, hovDetachHdr ? withA(kUeOrange, 0.35f) : kUePanelLo, 0.0f);
+        d->drawLine(d->user, rx + 1.0f, colY + colH - 1.0f, rx + rw, colY + colH - 1.0f, 1.0f, hovDetachHdr ? kUeOrange : kUeSeam);
+        d->drawText(d->user, rx + 10.0f * sc, colY + 4.0f * sc, 8.5f * sc, hovDetachHdr ? kUeText : kUeMuted,
+            g_outDragging ? "Drop Here to Detach to World Root" : "Item Label (Drag onto row = Attach)");
+        if (!g_outDragging) {
+            drawTextRight(d, rx + rw - 54.0f * sc, colY + 4.0f * sc, 8.5f * sc, kUeMuted, "Type");
+            drawTextRight(d, rx + rw - 10.0f * sc, colY + 4.0f * sc, 8.5f * sc, kUeMuted, "State");
+        }
 
         const float footH = 18.0f * sc;
         const float listY = colY + colH;
-        const float listH = std::max(36.0f * sc, outH - tabH - colH - footH);
+        const float listH = std::max(36.0f * sc, outH - tabH - bpBarH - colH - footH);
         const float rowH  = 21.0f * sc;
         const int   nOut  = (int)hud.sceneOutliner.size();
 
+        // Map real selection index -> visual row index (since Blueprint children are grouped under their parent!)
+        int visSelRow = 0;
         if (nOut > 0) {
             s.sceneSelectedIdx = std::clamp(s.sceneSelectedIdx, 0, nOut - 1);
+            for (int r = 0; r < nOut; ++r) {
+                if (hud.sceneOutliner[r].realItemIdx == s.sceneSelectedIdx) { visSelRow = r; break; }
+            }
             if (zOut) {
-                if (navDown) s.sceneSelectedIdx = (s.sceneSelectedIdx + 1) % nOut;
-                if (navUp)   s.sceneSelectedIdx = (s.sceneSelectedIdx - 1 + nOut) % nOut;
+                if (navDown) {
+                    visSelRow = (visSelRow + 1) % nOut;
+                    s.sceneSelectedIdx = std::clamp(hud.sceneOutliner[visSelRow].realItemIdx, 0, nOut - 1);
+                }
+                if (navUp) {
+                    visSelRow = (visSelRow - 1 + nOut) % nOut;
+                    s.sceneSelectedIdx = std::clamp(hud.sceneOutliner[visSelRow].realItemIdx, 0, nOut - 1);
+                }
                 if (navAccept) g_zone = 3; // A jumps directly into Details Inspector!
             }
             const float maxSc = std::max(0.0f, nOut * rowH - listH);
@@ -1572,11 +1681,23 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                 g_outlinerScroll -= in->mouseWheel * 36.0f * sc;
             }
             if (zOut && (navUp || navDown)) {
-                float sy = s.sceneSelectedIdx * rowH;
+                float sy = visSelRow * rowH;
                 if (sy < g_outlinerScroll) g_outlinerScroll = sy;
                 else if (sy + rowH > g_outlinerScroll + listH) g_outlinerScroll = sy + rowH - listH;
             }
             g_outlinerScroll = std::clamp(g_outlinerScroll, 0.0f, maxSc);
+        }
+
+        // Update Blueprint Outliner Drag-and-Drop state machine
+        if (g_outDragArmed && !ddOpen && hasPtr && in->mouseDown) {
+            float dx = mx - g_outDragStartX, dy = my - g_outDragStartY;
+            if (!g_outDragging && (dx * dx + dy * dy) > (6.0f * sc) * (6.0f * sc)) {
+                g_outDragging = true;
+            }
+        }
+        if (!hovDetachHdr) {
+            g_outDropDstUid = -1;
+            g_outDropDstLbl[0] = '\0';
         }
 
         d->pushClip(d->user, rx + 1.0f, listY, rw - 2.0f, listH);
@@ -1589,20 +1710,48 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                 if (iy + rowH < listY || iy > listY + listH) continue;
                 const auto& row = hud.sceneOutliner[i];
                 const NodColor kc = kindColor(row.kind);
-                bool sel = (s.sceneSelectedIdx == i);
-                bool hov = !ddOpen && hasPtr && hitRect(mx, my, rx + 1.0f, std::max(listY, iy), rw - 2.0f, rowH);
+                const bool sel = (s.sceneSelectedIdx == row.realItemIdx);
+                const bool hov = !ddOpen && hasPtr && hitRect(mx, my, rx + 1.0f, std::max(listY, iy), rw - 2.0f, rowH);
+                const bool isDragSrc = g_outDragging && (row.uid == g_outDragSrcUid);
+                const bool isDropTarget = g_outDragging && hov && (row.uid != g_outDragSrcUid) && (row.kind != 4);
+                if (isDropTarget) {
+                    g_outDropDstUid = row.uid;
+                    std::snprintf(g_outDropDstLbl, sizeof(g_outDropDstLbl), "%s", row.label);
+                }
 
-                NodColor bg = sel ? kUeBlueSel : (hov ? kUeRaised : ((i % 2 == 0) ? kUePanel : kUePanelAlt));
+                NodColor bg = isDropTarget ? withA(kUeViolet, 0.42f)
+                            : isDragSrc    ? withA(kUeBlue, 0.28f)
+                            : sel          ? kUeBlueSel
+                            : hov          ? kUeRaised
+                                           : ((i % 2 == 0) ? kUePanel : kUePanelAlt);
                 d->fillRect(d->user, rx + 1.0f, iy, rw - 2.0f, rowH, bg, 0.0f);
+                if (isDropTarget) {
+                    d->strokeRect(d->user, rx + 2.0f, iy + 1.0f, rw - 4.0f, rowH - 2.0f, kUeViolet, 1.6f, 2.0f);
+                } else if (row.isBpRoot && row.uid == hud.sceneActiveBpRootUid) {
+                    d->strokeRect(d->user, rx + 2.0f, iy + 1.0f, rw - 4.0f, rowH - 2.0f, withA(kUeViolet, 0.72f), 1.0f, 1.5f);
+                }
 
-                // Colored Actor Class Indicator Pip (indent attached children!)
-                const float indent = (row.parentUid > 0) ? (12.0f * sc) : 0.0f;
-                d->fillRect(d->user, rx + 8.0f * sc + indent, iy + 5.5f * sc, 3.0f * sc, rowH - 11.0f * sc, sel ? kUeText : (row.parentUid > 0 ? kUeBlueHi : kc), 1.5f);
+                // Colored Actor Class Indicator Pip + UE5 Tree Connector for attached Blueprint children!
+                const float indent = (row.parentUid > 0) ? (14.0f * sc) : 0.0f;
+                if (row.parentUid > 0) {
+                    d->drawLine(d->user, rx + 10.0f * sc, iy, rx + 10.0f * sc, iy + rowH * 0.55f, 1.2f, withA(kUeViolet, 0.75f));
+                    d->drawLine(d->user, rx + 10.0f * sc, iy + rowH * 0.55f, rx + 18.0f * sc, iy + rowH * 0.55f, 1.2f, withA(kUeViolet, 0.75f));
+                }
+                d->fillRect(d->user, rx + 8.0f * sc + indent, iy + 5.5f * sc, 3.0f * sc, rowH - 11.0f * sc,
+                    sel ? kUeText : (row.isBpRoot ? kUeViolet : (row.parentUid > 0 ? kUeBlueHi : kc)), 1.5f);
 
-                char dispLbl[64];
-                if (row.parentUid > 0) std::snprintf(dispLbl, sizeof(dispLbl), "L %s", row.label);
-                else std::snprintf(dispLbl, sizeof(dispLbl), "%s", row.label);
-                drawTextFit(d, rx + 16.0f * sc + indent, iy + 4.5f * sc, rw - 114.0f * sc - indent, 9.2f * sc, sel ? kUeText : withA(kUeText, 0.88f), dispLbl);
+                char dispLbl[72];
+                if (row.isBpRoot && row.bpChildCount > 0) {
+                    std::snprintf(dispLbl, sizeof(dispLbl), "[BP:%d] %s", row.bpChildCount, row.label);
+                } else if (row.isBpRoot) {
+                    std::snprintf(dispLbl, sizeof(dispLbl), "[BP] %s", row.label);
+                } else if (row.parentUid > 0 && row.attachBoneIdx > 0 && row.attachBoneIdx < 7) {
+                    std::snprintf(dispLbl, sizeof(dispLbl), "[%s] %s", kBpBoneShort[row.attachBoneIdx], row.label);
+                } else {
+                    std::snprintf(dispLbl, sizeof(dispLbl), "%s", row.label);
+                }
+                drawTextFit(d, rx + 15.0f * sc + indent, iy + 4.5f * sc, rw - 112.0f * sc - indent, 9.1f * sc,
+                    sel ? kUeText : (row.isBpRoot ? kUeViolet : withA(kUeText, 0.88f)), dispLbl);
 
                 drawTextRight(d, rx + rw - 54.0f * sc, iy + 5.0f * sc, 8.3f * sc, sel ? withA(kUeText, 0.90f) : kc, kindTag(row.kind));
 
@@ -1611,10 +1760,34 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                 else std::snprintf(stBuf, sizeof(stBuf), "%s %.0fm", row.frozen ? "FRZ" : "LIV", row.dist);
                 drawTextRight(d, rx + rw - 8.0f * sc, iy + 5.0f * sc, 8.2f * sc, sel ? kUeText : (row.pending ? kUeOrange : kUeMuted), stBuf);
 
-                if (clicked && hov) { s.sceneSelectedIdx = i; g_zone = 2; }
+                if (clicked && hov) {
+                    s.sceneSelectedIdx = std::clamp(row.realItemIdx, 0, nOut - 1);
+                    g_zone = 2;
+                    if (row.kind != 4 && !row.pending) {
+                        g_outDragArmed = true;
+                        g_outDragging  = false;
+                        g_outDragSrcUid = row.uid;
+                        std::snprintf(g_outDragSrcLbl, sizeof(g_outDragSrcLbl), "%s", row.label);
+                        g_outDragStartX = mx;
+                        g_outDragStartY = my;
+                    }
+                }
             }
         }
         d->popClip(d->user);
+
+        // Complete Outliner Drag-and-Drop Attach / Detach on mouse release!
+        if ((g_outDragArmed || g_outDragging) && (!in->mouseDown || ddOpen)) {
+            if (g_outDragging && !ddOpen && g_outDragSrcUid > 0 && g_outDropDstUid >= 0) {
+                s.sceneBpDragSrcUid = g_outDragSrcUid;
+                s.sceneBpDragDstUid = g_outDropDstUid;
+                s.sceneBpDragPending = true;
+            }
+            g_outDragArmed  = false;
+            g_outDragging   = false;
+            g_outDragSrcUid = 0;
+            g_outDropDstUid = -1;
+        }
 
         // Outliner Status Footer
         const float oFootY = ry + outH - footH;
@@ -1693,7 +1866,8 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
             }
 
             const float stepH = 23.0f * sc;
-            const float transformEstH = (selKind != 4) ? (346.0f * sc) : (218.0f * sc);
+            const float bpExtraH      = (hud.sceneSelParentUid > 0 || hud.sceneSelIsBpRoot) ? (30.0f * sc) : 0.0f;
+            const float transformEstH = (selKind != 4) ? (356.0f * sc + bpExtraH) : (218.0f * sc);
             const float assetEstH     = (selKind != 4)
                                       ? (g_secAssetOpen ? (hud.sceneAssetScanned
                                           ? (selKind == 0 ? 450.0f * sc : selKind == 1 ? 380.0f * sc : selKind == 2 ? 270.0f * sc : 285.0f * sc)
@@ -1734,34 +1908,70 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
             if (g_secTransformOpen) {
                 const float pStep = kPosSnaps[g_posSnapIdx];
                 const float rStep = kRotSnaps[g_rotSnapIdx];
+                const char* posFmt = (pStep < 0.01f) ? "%+.3fm" : ((pStep < 0.1f) ? "%+.2fm" : "%+.1fm");
+                const char* yawFmt = (rStep < 1.0f)  ? "%.2fd"  : "%.0f d";
+                const char* rotFmt = (rStep < 1.0f)  ? "%+.2fd" : "%+.0f d";
                 const float rowB  = 21.0f * sc;
                 cy += 4.0f * sc;
 
-                // Location sub-header + BBox Snap / Attach / Zero XYZ
+                // Location sub-header + Snap Ground (Lower to Ground!) + Zero XYZ
                 d->drawText(d->user, ix, cy + 2.0f * sc, 8.3f * sc, kUeMuted, hud.sceneSelBBoxInfo[0] ? hud.sceneSelBBoxInfo : "Location");
                 if (ueButton(d, ix + iw - 54.0f * sc, cy, 54.0f * sc, 15.0f * sc, sc, "Zero XYZ", kUeBlue, false, false, ptrInDet, mx, my, clicked, false)) {
                     g_pendingActions.push_back(ActionId::SceneRecenterAnchor);
                 }
-                if (ueButton(d, ix + iw - 114.0f * sc, cy, 56.0f * sc, 15.0f * sc, sc, "BBoxSnap", kUeGreen, false, false, ptrInDet, mx, my, clicked, false)) {
+                if (ueButton(d, ix + iw - 128.0f * sc, cy, 70.0f * sc, 15.0f * sc, sc, "Snap Ground", kUeGreen, false, false, ptrInDet, mx, my, clicked, false)) {
                     g_pendingActions.push_back(ActionId::SceneSnapBBoxGround);
                 }
                 cy += 18.0f * sc;
 
-                // Parent / Child Attachment Hierarchy Strip
-                drawTextFit(d, ix, cy + 2.0f * sc, iw - 112.0f * sc, 8.2f * sc, kUeBlueHi, hud.sceneSelParentLabel);
-                if (ueButton(d, ix + iw - 108.0f * sc, cy, 52.0f * sc, 15.0f * sc, sc, "Attach", kUeViolet, false, false, ptrInDet, mx, my, clicked, false)) {
-                    g_pendingActions.push_back(ActionId::SceneAttachToSelectedPrev);
+                // Blueprint Hierarchy & Attachment Strip
+                drawTextFit(d, ix, cy + 2.0f * sc, iw - 146.0f * sc, 8.1f * sc, hud.sceneSelIsBpRoot ? kUeViolet : kUeBlueHi, hud.sceneSelParentLabel);
+                if (ueButton(d, ix + iw - 142.0f * sc, cy, 46.0f * sc, 15.0f * sc, sc, hud.sceneSelIsBpRoot ? "BP Head" : "Set BP", kUeViolet, false, hud.sceneSelIsBpRoot, ptrInDet, mx, my, clicked, false)) {
+                    g_pendingActions.push_back(ActionId::SceneSetBlueprintRoot);
                 }
-                if (ueButton(d, ix + iw - 52.0f * sc, cy, 52.0f * sc, 15.0f * sc, sc, "Detach", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) {
+                if (ueButton(d, ix + iw - 93.0f * sc, cy, 45.0f * sc, 15.0f * sc, sc, "Attach", kUeBlue, false, false, ptrInDet, mx, my, clicked, false)) {
+                    g_pendingActions.push_back(hud.sceneActiveBpRootUid > 0 ? ActionId::SceneAttachToBlueprintRoot : ActionId::SceneAttachToSelectedPrev);
+                }
+                if (ueButton(d, ix + iw - 45.0f * sc, cy, 45.0f * sc, 15.0f * sc, sc, "Detach", kUeOrange, false, hud.sceneSelParentUid > 0, ptrInDet, mx, my, clicked, false)) {
                     g_pendingActions.push_back(ActionId::SceneDetachParent);
                 }
                 cy += 18.0f * sc;
 
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "X", kUeAxisX, &s.sceneEditOffX, -20.0f, 20.0f, pStep, pStep * 5.0f, "%+.1fm", zDet && g_detailsRow == 0, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                // Contextual Blueprint Bone / Collision Row (for Attached Children) OR BP Head Quick Actions
+                if (hud.sceneSelParentUid > 0) {
+                    static const std::vector<const char*> kBpBoneOpts = {
+                        "Entity Root", "Head Bone", "Right Hand", "Left Hand", "Pelvis", "Spine / Chest", "Feet"
+                    };
+                    s.sceneEditAttachBoneIdx = std::clamp(s.sceneEditAttachBoneIdx, 0, 6);
+                    const float colW = 46.0f * sc, snpW = 54.0f * sc;
+                    const float boneDdW = std::max(60.0f * sc, iw - colW - snpW - 8.0f * sc);
+                    if (ueDropdownBox(d, ix, cy, boneDdW, 18.0f * sc, sc, kBpBoneOpts[s.sceneEditAttachBoneIdx], 248, false,
+                                      ptrInDet, mx, my, clicked, false, &s.sceneEditAttachBoneIdx, 7, false, false)) {
+                        openIntDropdownC(248, ix, cy, boneDdW, 18.0f * sc, &s.sceneEditAttachBoneIdx, kBpBoneOpts);
+                    }
+                    if (ueButton(d, ix + boneDdW + 3.0f * sc, cy, snpW, 18.0f * sc, sc, "SnapBone", kUeViolet, false, false, ptrInDet, mx, my, clicked, false)) {
+                        g_pendingActions.push_back(ActionId::SceneSnapChildToBone);
+                    }
+                    if (ueButton(d, ix + boneDdW + snpW + 6.0f * sc, cy, colW, 18.0f * sc, sc, s.sceneEditAttachCol ? "Col:ON" : "Col:0", kUeOrange, false, s.sceneEditAttachCol, ptrInDet, mx, my, clicked, false)) {
+                        s.sceneEditAttachCol = !s.sceneEditAttachCol;
+                    }
+                    cy += 21.0f * sc;
+                } else if (hud.sceneSelIsBpRoot) {
+                    const float hw2 = (iw - 4.0f * sc) * 0.5f;
+                    if (ueButton(d, ix, cy, hw2, 18.0f * sc, sc, "Clone Entire Blueprint", kUeGreen, false, true, ptrInDet, mx, my, clicked, false)) {
+                        g_pendingActions.push_back(ActionId::SceneCloneBlueprint);
+                    }
+                    if (ueButton(d, ix + hw2 + 4.0f * sc, cy, hw2, 18.0f * sc, sc, "Detach All Children", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) {
+                        g_pendingActions.push_back(ActionId::SceneDetachAllChildren);
+                    }
+                    cy += 21.0f * sc;
+                }
+
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "X", kUeAxisX, &s.sceneEditOffX, -20.0f, 20.0f, pStep, pStep * 5.0f, posFmt, zDet && g_detailsRow == 0, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 2.0f * sc;
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Y", kUeAxisY, &s.sceneEditOffY, -20.0f, 20.0f, pStep, pStep * 5.0f, "%+.1fm", zDet && g_detailsRow == 1, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Y", kUeAxisY, &s.sceneEditOffY, -20.0f, 20.0f, pStep, pStep * 5.0f, posFmt, zDet && g_detailsRow == 1, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 2.0f * sc;
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Z", kUeAxisZ, &s.sceneEditOffZ, -10.0f, 25.0f, pStep, pStep * 5.0f, "%+.1fm", zDet && g_detailsRow == 2, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Z", kUeAxisZ, &s.sceneEditOffZ, -10.0f, 25.0f, pStep, pStep * 5.0f, posFmt, zDet && g_detailsRow == 2, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 6.0f * sc;
 
                 // Rotation sub-header + 0 Rot
@@ -1772,11 +1982,11 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                 }
                 cy += 18.0f * sc;
 
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Z", kUeAxisZ, &s.sceneEditYaw,   0.0f,   360.0f, rStep, 15.0f, "%.0f d",  zDet && g_detailsRow == 3, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Z", kUeAxisZ, &s.sceneEditYaw,   0.0f,   360.0f, rStep, std::max(rStep * 5.0f, 5.0f), yawFmt, zDet && g_detailsRow == 3, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 2.0f * sc;
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Y", kUeAxisY, &s.sceneEditPitch, -90.0f,  90.0f, rStep, 15.0f, "%+.0f d", zDet && g_detailsRow == 4, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "Y", kUeAxisY, &s.sceneEditPitch, -90.0f,  90.0f, rStep, std::max(rStep * 5.0f, 5.0f), rotFmt, zDet && g_detailsRow == 4, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 2.0f * sc;
-                ueAxisSlider(d, ix, cy, iw, rowB, sc, "X", kUeAxisX, &s.sceneEditRoll,  -180.0f, 180.0f, rStep, 15.0f, "%+.0f d", zDet && g_detailsRow == 5, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                ueAxisSlider(d, ix, cy, iw, rowB, sc, "X", kUeAxisX, &s.sceneEditRoll,  -180.0f, 180.0f, rStep, std::max(rStep * 5.0f, 5.0f), rotFmt, zDet && g_detailsRow == 5, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast, true);
                 cy += rowB + 6.0f * sc;
 
                 // Native Entity Resizer (Cars, Props, NPCs, Animals — fwEntity::SetMatrix +0x5C/+0x6C & Metabolism Scale!)
@@ -2471,8 +2681,31 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
     }
 
     // ========================================================================
-    // 7. FLOATING SCROLLABLE UE5 DROPDOWN OVERLAY (DRAWN LAST ON TOP OF EVERYTHING!)
+    // 7. FLOATING BLUEPRINT DRAG GHOST & SCROLLABLE UE5 DROPDOWN OVERLAY (DRAWN LAST!)
     // ========================================================================
+    if (g_outDragging && hasPtr && !ddOpen) {
+        char ghostBuf[120];
+        NodColor gCol = kUeViolet;
+        if (g_outDropDstUid == 0) {
+            std::snprintf(ghostBuf, sizeof(ghostBuf), "Detach '%s' -> World Root", g_outDragSrcLbl);
+            gCol = kUeOrange;
+        } else if (g_outDropDstUid > 0) {
+            std::snprintf(ghostBuf, sizeof(ghostBuf), "Attach '%s' -> '%s'", g_outDragSrcLbl, g_outDropDstLbl);
+            gCol = kUeViolet;
+        } else {
+            std::snprintf(ghostBuf, sizeof(ghostBuf), "Drag '%s' onto any row to attach...", g_outDragSrcLbl);
+            gCol = kUeBlueHi;
+        }
+        float gw = std::clamp(d->measureText(d->user, 9.0f * sc, ghostBuf) + 18.0f * sc, 130.0f * sc, 310.0f * sc);
+        float gh = 20.0f * sc;
+        float gx = std::clamp(mx - gw * 0.5f, 6.0f * sc, std::max(6.0f * sc, W - gw - 6.0f * sc));
+        float gy = std::clamp(my - gh - 8.0f * sc, 6.0f * sc, std::max(6.0f * sc, H - gh - 6.0f * sc));
+        d->fillRect(d->user, gx + 2.0f, gy + 3.0f, gw, gh, rgba(0.0f, 0.0f, 0.0f, 0.55f), 4.0f * sc);
+        d->fillRect(d->user, gx, gy, gw, gh, rgba(0.11f, 0.09f, 0.16f, 0.96f), 4.0f * sc);
+        d->strokeRect(d->user, gx, gy, gw, gh, gCol, 1.4f, 4.0f * sc);
+        drawTextCenterFit(d, gx + gw * 0.5f, gy + 5.0f * sc, gw - 10.0f * sc, 9.0f * sc, kUeText, ghostBuf);
+    }
+
     renderFloatingDropdown(d, in, W, H, sc);
 
     return exitToMenu;
@@ -2485,6 +2718,10 @@ void onClose() {
     g_gizmoHoverAxis = -1;
     g_gizmoDragAxis = -1;
     g_state.sceneDragAxis = -1;
+    g_outDragArmed = false;
+    g_outDragging = false;
+    g_outDragSrcUid = 0;
+    g_outDropDstUid = -1;
 }
 
 } // namespace shades::ui::studio
