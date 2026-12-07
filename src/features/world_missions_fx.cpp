@@ -235,32 +235,45 @@ static void stepMacro(ShadesState& s, Ped player, Vehicle veh, bool inVeh, float
             pushToast(trimCopy(rest));
         } else if (cmd == "tp" || cmd == "teleport") {
             float x = 0, y = 0, z = 0;
-            if (iss >> x >> y >> z) warpEntitySafe(moveEnt, x, y, z);
+            if ((iss >> x >> y >> z) && std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                warpEntitySafe(moveEnt, x, y, z);
+            }
         } else if (cmd == "heal") {
             if (localPed) { R::pedReplenishSilent(localPed); R::pedReplenishArmor(localPed); R::pedReplenishStamina(localPed); }
         } else if (cmd == "repair") {
             if (curVeh) R::vehicleRepairSilent(curVeh);
         } else if (cmd == "god") {
             std::string v; iss >> v;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             bool on = (v == "1" || v == "on" || v == "true");
             s.godMode = on;
             { std::lock_guard<std::mutex> lk(g_mutex); g_state.godMode = on; }
         } else if (cmd == "wanted") {
             int lvl = 0; iss >> lvl;
-            if (localPed) R::setWantedLevel(localPed, lvl);
+            if (localPed) R::setWantedLevel(localPed, std::clamp(lvl, 0, 5));
         } else if (cmd == "water") {
-            float off = 0.0f; iss >> off;
-            s.v2WaterOffset = std::clamp(off, -100.0f, 120.0f);
-            R::setWaterHeightOffset(s.v2WaterOffset);
-            { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2WaterOffset = s.v2WaterOffset; }
+            float off = 0.0f;
+            if ((iss >> off) && std::isfinite(off)) {
+                s.v2WaterOffset = std::clamp(off, -100.0f, 120.0f);
+                R::setWaterHeightOffset(s.v2WaterOffset);
+                g_prevWaterOffset = s.v2WaterOffset;
+                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2WaterOffset = s.v2WaterOffset; }
+            }
         } else if (cmd == "seastate") {
-            int st = -1; iss >> st;
-            s.v2SeaState = std::clamp(st, -1, 12);
-            R::setWaterSeaState(s.v2SeaState);
+            int st = -1;
+            if (iss >> st) {
+                s.v2SeaState = std::clamp(st, -1, 12);
+                R::setWaterSeaState(s.v2SeaState);
+                g_prevSeaState = s.v2SeaState;
+                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2SeaState = s.v2SeaState; }
+            }
         } else if (cmd == "fov") {
-            float f = 0.0f; iss >> f;
-            s.v2CamFovDeg = f;
-            { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2CamFovDeg = f; }
+            float f = 0.0f;
+            if ((iss >> f) && std::isfinite(f)) {
+                f = (f <= 0.0f) ? 0.0f : std::clamp(f, 20.0f, 130.0f);
+                s.v2CamFovDeg = f;
+                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2CamFovDeg = f; }
+            }
         } else if (cmd == "time") {
             int h = 12, m = 0; iss >> h >> m;
             N::CLOCK::SET_CLOCK_TIME(std::clamp(h, 0, 23), std::clamp(m, 0, 59), 0);
@@ -274,7 +287,9 @@ static void stepMacro(ShadesState& s, Ped player, Vehicle veh, bool inVeh, float
         } else if (cmd == "repeat") {
             int cnt = 1; iss >> cnt;
             cnt = std::clamp(cnt, 1, 1000);
-            g_macro.loops.push_back(MacroRunner::LoopFrame{ g_macro.pc, cnt - 1 });
+            if (g_macro.loops.size() < 16) {
+                g_macro.loops.push_back(MacroRunner::LoopFrame{ g_macro.pc, cnt - 1 });
+            }
         } else if (cmd == "end") {
             if (!g_macro.loops.empty()) {
                 auto& top = g_macro.loops.back();
@@ -552,6 +567,12 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
 
 void resetAll(ShadesState& s) {
     g_macro.running = false;
+    g_pendingMissionHash = 0u;
+    g_pendingMissionStrIdx = 0x0FFFFFFFu;
+    if (g_pendingMissionReqHandle != 0x0FFFFFFFu) {
+        R::releaseScriptStreamHandle(g_pendingMissionReqHandle);
+        g_pendingMissionReqHandle = 0x0FFFFFFFu;
+    }
     unfreezeAllTracked();
     g_prevFreezeWorld = false;
     R::setWaterHeightOffset(0.0f);
@@ -569,6 +590,8 @@ void resetAll(ShadesState& s) {
     g_prevGhostTown = false;
     s.v2WaterOffset = 0.0f;
     s.v2SeaState = -1;
+    s.pedDensity = 1.0f;
+    s.trafficDensity = 1.0f;
     s.v2DirectPedDensity = 1.0f;
     s.v2DirectVehDensity = 1.0f;
     s.v2GhostTown = false;

@@ -121,7 +121,7 @@ inline int walkPoolLockedSeh(const PoolHeader& ph, uint8_t wantType,
     using LockFn = void(*)(void*);
     using GuidFn = void(*)(void*, ShviGuid*, uint32_t);
     int written = curCount;
-    bool locked = false;
+    volatile bool locked = false;
     __try {
         reinterpret_cast<LockFn>(lockFn)(reinterpret_cast<void*>(lockObj));
         locked = true;
@@ -206,7 +206,7 @@ inline bool buildGuidForPtrSeh(uintptr_t entPtr, uintptr_t lockObj, uintptr_t lo
     if (entPtr < 0x10000ULL || entPtr > 0x7FFFFFFEFFFFULL || (entPtr & 3ULL) != 0) return false;
     using LockFn = void(*)(void*);
     using GuidFn = void(*)(void*, ShviGuid*, uint32_t);
-    bool locked = false;
+    volatile bool locked = false;
     __try {
         reinterpret_cast<LockFn>(lockFn)(reinterpret_cast<void*>(lockObj));
         locked = true;
@@ -252,6 +252,17 @@ inline int getAllPedPtrs(uintptr_t* outPtrs, int cap) {
         n = detail::walkPoolPtrsSeh(ph, 3, outPtrs, n, cap);
     }
     return n;
+}
+
+// Raw CVehicle* pointer snapshot (zero GUID allocations).
+inline int getAllVehPtrs(uintptr_t* outPtrs, int cap) {
+    if (!outPtrs || cap <= 0) return 0;
+    detail::ensureInit();
+    detail::PoolHeader ph{};
+    if (detail::readPoolHeader(detail::kRvaVehPool, ph) && ph.liveCount > 0) {
+        return detail::walkPoolPtrsSeh(ph, 2, outPtrs, 0, cap);
+    }
+    return 0;
 }
 
 inline int getAllPeds(ShviGuid* out, int cap) {
@@ -440,7 +451,9 @@ inline int scanRawPoolByModelSeh(const PoolHeader& ph, uint8_t wantType, uintptr
             if (miPtr < 0x10000ULL || miPtr > 0x7FFFFFFEFFFFULL) continue;
             uint64_t key64 = *reinterpret_cast<const uint64_t*>(miPtr + 0x60);
             if (key64 == 0ULL) continue;
-            if ((wantKey64 != 0ULL && key64 != wantKey64) && static_cast<uint32_t>(key64) != wantHash32) continue;
+            bool hit64 = (wantKey64 != 0ULL && key64 == wantKey64);
+            bool hit32 = (wantHash32 != 0u && static_cast<uint32_t>(key64) == wantHash32);
+            if (!hit64 && !hit32) continue;
 
             float fx = *reinterpret_cast<const float*>(entPtr + 0x70);
             float fy = *reinterpret_cast<const float*>(entPtr + 0x74);
@@ -521,6 +534,8 @@ inline int scanRawEntitiesNear(int poolKind, float ax, float ay, float az, float
     int n = 0;
     if (poolKind == 0) {
         if (detail::readPoolHeader(detail::kRvaPedPoolA, ph) && ph.liveCount > 0)
+            n = detail::scanRawPoolNearSeh(ph, 3, modBase, ax, ay, az, bx, by, bz, maxSq, out, n, cap);
+        if (detail::readPoolHeader(detail::kRvaPedPoolB, ph) && ph.liveCount > 0)
             n = detail::scanRawPoolNearSeh(ph, 3, modBase, ax, ay, az, bx, by, bz, maxSq, out, n, cap);
     } else if (poolKind == 1) {
         if (detail::readPoolHeader(detail::kRvaVehPool, ph) && ph.liveCount > 0)

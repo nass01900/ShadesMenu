@@ -1,12 +1,20 @@
 ﻿param(
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    [string]$SdkDir = "",
+    [string]$OutDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$sdkDir = Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\sdk"
-$outDir = Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\scripts"
+if (-not $SdkDir) {
+    $SdkDir = if ($env:SHVI_SDK_DIR) { $env:SHVI_SDK_DIR } else { Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\sdk" }
+}
+if (-not $OutDir) {
+    $OutDir = if ($env:SHVI_SCRIPTS_DIR) { $env:SHVI_SCRIPTS_DIR } else { Join-Path $root "..\ScriptHookVI_v1.0_Public_Release\scripts" }
+}
+$sdkDir = $SdkDir
+$outDir = $OutDir
 $buildDir = Join-Path $root "build"
 
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
@@ -27,7 +35,7 @@ $stagedAsi = Join-Path $buildDir "ShadesMenu.asi"
 $outAsi = Join-Path $outDir "ShadesMenu.asi"
 $libPath = Join-Path $sdkDir "ScriptHookVI.lib"
 
-$cmd = "`"$vcvars`" >nul && cl.exe /nologo /std:c++20 /utf-8 /EHsc /W3 /MD /LD $optFlag /I`"$sdkDir`" /I`"$(Join-Path $root 'src')`" /Fo`"$buildDir\\`" /Fe`"$stagedAsi`" $($sources -join ' ') `"$libPath`" user32.lib winmm.lib"
+$cmd = "`"$vcvars`" >nul && cl.exe /nologo /std:c++20 /utf-8 /EHa /W3 /MD /LD $optFlag /I`"$sdkDir`" /I`"$(Join-Path $root 'src')`" /Fo`"$buildDir\\`" /Fe`"$stagedAsi`" $($sources -join ' ') `"$libPath`" user32.lib winmm.lib"
 
 Write-Host "Building ShadesMenu.asi (x64)..." -ForegroundColor Cyan
 cmd.exe /c $cmd

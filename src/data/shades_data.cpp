@@ -47,10 +47,17 @@ struct ShadesDataDb {
     std::vector<AnimDictEntry>     animDicts;
 };
 
+struct SafeLoaderThread {
+    std::thread t;
+    ~SafeLoaderThread() {
+        if (t.joinable()) t.detach();
+    }
+};
+
 static ShadesDataDb      g_db;
 static std::atomic<bool> g_started{ false };
 static std::atomic<bool> g_cancel{ false };
-static std::thread       g_loaderThread;
+static SafeLoaderThread  g_loaderThread;
 static std::atomic<bool> g_worldReady{ false };
 static std::atomic<bool> g_armoryReady{ false };
 static std::atomic<bool> g_objectsReady{ false };
@@ -462,13 +469,17 @@ static void loaderThreadFn() {
     if (g_cancel.load(std::memory_order_acquire)) return;
     DWORD elapsed = GetTickCount() - t0;
 
-    std::snprintf(g_status, sizeof(g_status),
-        "ShadesData OK (%ums: %zu objs, %zu MLOs, %zu TC, %zu att)",
-        static_cast<unsigned>(elapsed),
-        g_db.objects.size(),
-        g_db.interiors.size(),
-        g_db.timecycles.size(),
-        g_db.weaponAttachments.size());
+    if (!isWorldReady() && !isArmoryReady() && !isObjectsReady() && !isActorsReady()) {
+        std::snprintf(g_status, sizeof(g_status), "ShadesData missing (0 .spack packs found)");
+    } else {
+        std::snprintf(g_status, sizeof(g_status),
+            "ShadesData OK (%ums: %zu objs, %zu MLOs, %zu TC, %zu att)",
+            static_cast<unsigned>(elapsed),
+            g_db.objects.size(),
+            g_db.interiors.size(),
+            g_db.timecycles.size(),
+            g_db.weaponAttachments.size());
+    }
     shviLog((std::string("[ShadesData] ") + g_status).c_str());
 }
 
@@ -478,13 +489,13 @@ void startAsyncLoad() {
     if (g_started.exchange(true, std::memory_order_acq_rel)) return;
     g_cancel.store(false, std::memory_order_release);
     std::snprintf(g_status, sizeof(g_status), "Loading ShadesData packs...");
-    g_loaderThread = std::thread(&loaderThreadFn);
+    g_loaderThread.t = std::thread(&loaderThreadFn);
 }
 
 void shutdown() {
     g_cancel.store(true, std::memory_order_release);
-    if (g_loaderThread.joinable()) {
-        g_loaderThread.join();
+    if (g_loaderThread.t.joinable()) {
+        g_loaderThread.t.join();
     }
 }
 
@@ -496,21 +507,21 @@ bool isAllReady()     { return isWorldReady() && isArmoryReady() && isObjectsRea
 
 const char* statusText() { return g_status; }
 
-const std::vector<InteriorEntry>&     interiors()         { return g_db.interiors; }
-const std::vector<WorldLocEntry>&     worldLocations()    { return g_db.worldLocations; }
-const std::vector<WeatherEntry>&      weathers()          { return g_db.weathers; }
-const std::vector<TimecycleEntry>&    timecycles()        { return g_db.timecycles; }
-const std::vector<ExplosionEntry>&    explosions()        { return g_db.explosions; }
-const std::vector<RadioStationEntry>& radioStations()     { return g_db.radioStations; }
-const std::vector<PtfxEffectEntry>&   ptfxEffects()       { return g_db.ptfxEffects; }
-const std::vector<ScenarioEntry>&     scenarios()         { return g_db.scenarios; }
-const std::vector<CrimeEntry>&        crimes()            { return g_db.crimes; }
-const std::vector<WeaponAttachEntry>& weaponAttachments() { return g_db.weaponAttachments; }
-const std::vector<CatalogSpItem>&     catalogItems()      { return g_db.catalogItems; }
-const std::vector<ObjectPropEntry>&   objects()           { return g_db.objects; }
-const std::vector<std::string>&       objectGroups()      { return g_db.objectGroups; }
-const std::vector<PedKitEntry>&       pedKits()           { return g_db.pedKits; }
-const std::vector<AnimDictEntry>&     animDicts()         { return g_db.animDicts; }
+const std::vector<InteriorEntry>&     interiors()         { static const std::vector<InteriorEntry> kE;     return isWorldReady()   ? g_db.interiors         : kE; }
+const std::vector<WorldLocEntry>&     worldLocations()    { static const std::vector<WorldLocEntry> kE;     return isWorldReady()   ? g_db.worldLocations    : kE; }
+const std::vector<WeatherEntry>&      weathers()          { static const std::vector<WeatherEntry> kE;      return isWorldReady()   ? g_db.weathers          : kE; }
+const std::vector<TimecycleEntry>&    timecycles()        { static const std::vector<TimecycleEntry> kE;    return isWorldReady()   ? g_db.timecycles        : kE; }
+const std::vector<ExplosionEntry>&    explosions()        { static const std::vector<ExplosionEntry> kE;    return isWorldReady()   ? g_db.explosions        : kE; }
+const std::vector<RadioStationEntry>& radioStations()     { static const std::vector<RadioStationEntry> kE; return isWorldReady()   ? g_db.radioStations     : kE; }
+const std::vector<PtfxEffectEntry>&   ptfxEffects()       { static const std::vector<PtfxEffectEntry> kE;   return isWorldReady()   ? g_db.ptfxEffects       : kE; }
+const std::vector<ScenarioEntry>&     scenarios()         { static const std::vector<ScenarioEntry> kE;     return isWorldReady()   ? g_db.scenarios         : kE; }
+const std::vector<CrimeEntry>&        crimes()            { static const std::vector<CrimeEntry> kE;        return isWorldReady()   ? g_db.crimes            : kE; }
+const std::vector<WeaponAttachEntry>& weaponAttachments() { static const std::vector<WeaponAttachEntry> kE; return isArmoryReady()  ? g_db.weaponAttachments : kE; }
+const std::vector<CatalogSpItem>&     catalogItems()      { static const std::vector<CatalogSpItem> kE;     return isArmoryReady()  ? g_db.catalogItems      : kE; }
+const std::vector<ObjectPropEntry>&   objects()           { static const std::vector<ObjectPropEntry> kE;   return isObjectsReady() ? g_db.objects           : kE; }
+const std::vector<std::string>&       objectGroups()      { static const std::vector<std::string> kE;       return isObjectsReady() ? g_db.objectGroups      : kE; }
+const std::vector<PedKitEntry>&       pedKits()           { static const std::vector<PedKitEntry> kE;       return isActorsReady()  ? g_db.pedKits           : kE; }
+const std::vector<AnimDictEntry>&     animDicts()         { static const std::vector<AnimDictEntry> kE;     return isActorsReady()  ? g_db.animDicts         : kE; }
 
 const ObjectPropEntry* findObjectByHash(uint32_t hash) {
     if (!isObjectsReady()) return nullptr;
@@ -532,7 +543,7 @@ void getAttachmentsForWeapon(uint32_t weaponHash, std::vector<const WeaponAttach
 
 void searchObjects(const char* query, const char* groupFilter, std::vector<int>& outIndices, int maxResults) {
     outIndices.clear();
-    if (!isObjectsReady()) return;
+    if (!isObjectsReady() || maxResults <= 0) return;
     std::string q = toLowerCopy(query);
     bool useGroup = (groupFilter && groupFilter[0] && std::strcmp(groupFilter, "All") != 0);
     for (int i = 0; i < static_cast<int>(g_db.objects.size()); ++i) {
@@ -546,7 +557,7 @@ void searchObjects(const char* query, const char* groupFilter, std::vector<int>&
 
 void searchInteriors(const char* query, std::vector<int>& outIndices, int maxResults) {
     outIndices.clear();
-    if (!isWorldReady()) return;
+    if (!isWorldReady() || maxResults <= 0) return;
     std::string q = toLowerCopy(query);
     for (int i = 0; i < static_cast<int>(g_db.interiors.size()); ++i) {
         const auto& e = g_db.interiors[static_cast<size_t>(i)];
@@ -558,7 +569,7 @@ void searchInteriors(const char* query, std::vector<int>& outIndices, int maxRes
 
 void searchTimecycles(const char* query, std::vector<int>& outIndices, int maxResults) {
     outIndices.clear();
-    if (!isWorldReady()) return;
+    if (!isWorldReady() || maxResults <= 0) return;
     std::string q = toLowerCopy(query);
     for (int i = 0; i < static_cast<int>(g_db.timecycles.size()); ++i) {
         const auto& e = g_db.timecycles[static_cast<size_t>(i)];
@@ -570,7 +581,7 @@ void searchTimecycles(const char* query, std::vector<int>& outIndices, int maxRe
 
 void searchAnimDicts(const char* query, std::vector<int>& outIndices, int maxResults) {
     outIndices.clear();
-    if (!isActorsReady()) return;
+    if (!isActorsReady() || maxResults <= 0) return;
     std::string q = toLowerCopy(query);
     for (int i = 0; i < static_cast<int>(g_db.animDicts.size()); ++i) {
         const auto& e = g_db.animDicts[static_cast<size_t>(i)];
@@ -582,7 +593,7 @@ void searchAnimDicts(const char* query, std::vector<int>& outIndices, int maxRes
 
 void searchScenarios(const char* query, std::vector<int>& outIndices, int maxResults) {
     outIndices.clear();
-    if (!isWorldReady()) return;
+    if (!isWorldReady() || maxResults <= 0) return;
     std::string q = toLowerCopy(query);
     for (int i = 0; i < static_cast<int>(g_db.scenarios.size()); ++i) {
         const auto& e = g_db.scenarios[static_cast<size_t>(i)];

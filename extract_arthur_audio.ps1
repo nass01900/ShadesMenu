@@ -1,9 +1,11 @@
 param(
-    [string]$Rdr2Dir = "C:\Games\Red Dead Redemption 2"
+    [string]$Rdr2Dir = "C:\Games\Red Dead Redemption 2",
+    [string]$ToolsDir = ""
 )
 $ErrorActionPreference = "Stop"
 
-$toolsDir = "C:\Users\nasim\.gemini\antigravity\brain\a3d69c70-bd79-4ad2-974a-9c080c556d23\scratch\rdr2_tools"
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$toolsDir = if ($ToolsDir) { $ToolsDir } elseif ($env:RDR2_TOOLS_DIR) { $env:RDR2_TOOLS_DIR } else { Join-Path $scriptRoot "tools\rdr2_tools" }
 $binDir   = Join-Path $toolsDir "Swage\build\src\explorer\Release"
 $vgm      = Join-Path $toolsDir "vgmstream\vgmstream-cli.exe"
 $rawOut   = Join-Path $toolsDir "extracted"

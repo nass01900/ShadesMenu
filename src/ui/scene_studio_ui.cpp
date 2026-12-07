@@ -472,6 +472,19 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
         }
     }
 
+    if (!g_dd.justOpened) {
+        const bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
+        if (in->navBack && !(g_dd.searchable && bsDown)) {
+            if (g_dd.searchable && g_dd.searchBuf[0] != '\0') {
+                g_dd.searchBuf[0] = '\0';
+                rebuildDropdownFilter();
+            } else {
+                closeDropdown();
+                return;
+            }
+        }
+    }
+
     const int cnt = (int)g_dd.filtered.size();
     const int maxVis = std::max(1, std::min(10, cnt));
     const float itemH = 21.0f * sc;
@@ -492,15 +505,6 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
 
     // Controller / Keyboard Dropdown Navigation
     if (!g_dd.justOpened) {
-        if (in->navBack) {
-            if (g_dd.searchable && g_dd.searchBuf[0] != '\0') {
-                g_dd.searchBuf[0] = '\0';
-                rebuildDropdownFilter();
-                return;
-            }
-            closeDropdown();
-            return;
-        }
         if (cnt > 0) {
             int step = in->navFast ? 6 : 1;
             if (in->navDown)  g_dd.hoverIdx = (g_dd.hoverIdx + step) % cnt;
@@ -816,7 +820,9 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
         if (pollTypingInput(s.sceneScenSearch, sizeof(s.sceneScenSearch))) {
             s.sceneActorScenIdx = 0;
         }
-        if (in->navBack || (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) {
+        const bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
+        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if ((in->navBack && !bsDown) || escDown || (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) {
             g_scenSearchFocused = false;
         }
     }
@@ -862,7 +868,7 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
     if (zTop) {
         if (navLeft)  g_topFocus = (g_topFocus + 12) % 13;
         if (navRight) g_topFocus = (g_topFocus + 1) % 13;
-        if (navDown)  { g_zone = g_drawerOpen ? 1 : 2; }
+        if (navDown && g_topFocus != 10)  { g_zone = g_drawerOpen ? 1 : 2; }
     }
 
     // ---- UE5 Exact Frame Geometry ----
@@ -2451,6 +2457,9 @@ void onClose() {
     closeDropdown();
     g_dragSlider = nullptr;
     g_scenSearchFocused = false;
+    g_gizmoHoverAxis = -1;
+    g_gizmoDragAxis = -1;
+    g_state.sceneDragAxis = -1;
 }
 
 } // namespace shades::ui::studio

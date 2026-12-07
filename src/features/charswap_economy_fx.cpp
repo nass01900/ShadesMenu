@@ -162,8 +162,14 @@ static void startPlayerVoiceScan(Ped playerPed) {
 }
 
 static SwapJob g_swap;
-static alignas(16) uint8_t s_swapPedDesc[0x200]{};
+static alignas(16) uint8_t s_swapPedDescRing[16][0x200]{};
+static uint32_t s_swapPedDescSlot = 0;
 static alignas(16) uint8_t s_swapNoCb[32]{};
+struct DeferredSwapStream {
+    uint16_t reqBuf[16]{};
+    int      ticksLeft = 180;
+};
+static std::vector<DeferredSwapStream> g_deferredSwapStreams;
 static Ped     g_origPlayerPed{};
 static Ped     g_swappedPed{};
 static bool    g_isSwapped = false;
@@ -177,12 +183,31 @@ static bool withGameLockSafe(Fn&& fn) {
     if (!g_cs.lockFn || !g_cs.unlockFn || !base) return false;
     return E::crash_shield::runLocked(base + kNativeLockObjRva, g_cs.lockFn, g_cs.unlockFn, std::forward<Fn>(fn));
 }
-static void releaseSwapStream() {
+static void releaseSwapStream(bool deferForSafety = false) {
     if (g_cs.ok && (g_swap.reqBuf[0] & 0x3FFFu) != 0) {
-        withGameLockSafe([&]() {
-            reinterpret_cast<void(*)(void*)>(g_cs.streamRelFn)(g_swap.reqBuf);
-        });
+        if (deferForSafety) {
+            DeferredSwapStream d{};
+            std::memcpy(d.reqBuf, g_swap.reqBuf, sizeof(d.reqBuf));
+            d.ticksLeft = 180;
+            g_deferredSwapStreams.push_back(d);
+        } else {
+            withGameLockSafe([&]() {
+                reinterpret_cast<void(*)(void*)>(g_cs.streamRelFn)(g_swap.reqBuf);
+            });
+        }
         std::memset(g_swap.reqBuf, 0, sizeof(g_swap.reqBuf));
+    }
+}
+
+static void pumpDeferredSwapStreams() {
+    if (g_deferredSwapStreams.empty() || !g_cs.ok) return;
+    for (int i = (int)g_deferredSwapStreams.size() - 1; i >= 0; --i) {
+        if (--g_deferredSwapStreams[i].ticksLeft <= 0) {
+            withGameLockSafe([&]() {
+                reinterpret_cast<void(*)(void*)>(g_cs.streamRelFn)(g_deferredSwapStreams[i].reqBuf);
+            });
+            g_deferredSwapStreams.erase(g_deferredSwapStreams.begin() + i);
+        }
     }
 }
 
@@ -226,6 +251,10 @@ static void restoreOriginalCharacter() {
         pushToast("Already playing original character");
         return;
     }
+    if (!g_origPlayerPed.valid() || !N::ENTITY::DOES_ENTITY_EXIST(g_origPlayerPed)) {
+        pushToast("Cannot restore: original character ped no longer exists");
+        return;
+    }
     Ped cur = N::PLAYER::PLAYER_PED_ID();
     Vec3 curPos{};
     float curHead = 0.0f;
@@ -233,16 +262,18 @@ static void restoreOriginalCharacter() {
         curPos = N::ENTITY::GET_ENTITY_COORDS(cur, true);
         curHead = N::ENTITY::GET_ENTITY_HEADING(cur);
     }
-    if (g_origPlayerPed.valid() && N::ENTITY::DOES_ENTITY_EXIST(g_origPlayerPed)) {
-        N::ENTITY::SET_ENTITY_INVINCIBLE(g_origPlayerPed, false);
-        N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(g_origPlayerPed, true, true);
-        N::ENTITY::SET_ENTITY_VISIBLE(g_origPlayerPed, true);
-        N::ENTITY::FREEZE_ENTITY_POSITION(g_origPlayerPed, false);
-        if (curPos.x != 0.0f || curPos.y != 0.0f) {
-            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_origPlayerPed, curPos);
-            N::ENTITY::SET_ENTITY_HEADING(g_origPlayerPed, curHead);
-        }
-        invokeChangePlayerPed(g_origPlayerPed);
+    N::ENTITY::SET_ENTITY_INVINCIBLE(g_origPlayerPed, false);
+    N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(g_origPlayerPed, true, true);
+    N::ENTITY::SET_ENTITY_VISIBLE(g_origPlayerPed, true);
+    N::ENTITY::FREEZE_ENTITY_POSITION(g_origPlayerPed, false);
+    if (curPos.x != 0.0f || curPos.y != 0.0f) {
+        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_origPlayerPed, curPos);
+        N::ENTITY::SET_ENTITY_HEADING(g_origPlayerPed, curHead);
+    }
+    if (!invokeChangePlayerPed(g_origPlayerPed)) {
+        // Re-park original ped safely; NEVER hide/freeze the active player ped if swap failed!
+        pushToast("Restore original character failed (exit vehicle/cutscene and retry)");
+        return;
     }
     if (g_swappedPed.valid() && g_swappedPed != g_origPlayerPed) {
         cleanupPedEntity(g_swappedPed);
@@ -290,7 +321,7 @@ static void startCharSwapCustom(uint32_t hash32, uint64_t key64, uint32_t packed
         g_origPlayerPed = playerPed;
     }
     if (g_swap.phase != SwapPhase::Idle) {
-        releaseSwapStream();
+        releaseSwapStream(g_swap.phase == SwapPhase::WaitingPed);
         if (g_swap.candidatePed.valid() && g_swap.candidatePed != g_origPlayerPed && g_swap.candidatePed != g_swappedPed) {
             cleanupPedEntity(g_swap.candidatePed);
         }
@@ -332,6 +363,7 @@ static void startCharSwap(int presetIdx, Ped playerPed) {
 } // anonymous namespace
 
 void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
+    pumpDeferredSwapStreams();
     if (!playerPed.valid()) return;
 
     // 1. Emergency death auto-restore when swapped into another model
@@ -369,28 +401,34 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                  0.0f, 0.0f, 1.0f, 0.0f,
                  g_swap.spawnPos.x, g_swap.spawnPos.y, g_swap.spawnPos.z, 0.0f
             };
-            std::memset(s_swapPedDesc, 0, sizeof(s_swapPedDesc));
+            uint8_t* desc = s_swapPedDescRing[s_swapPedDescSlot++ & 15u];
+            std::memset(desc, 0, 0x200);
             uint32_t pk = g_swap.packed;
+            int qRet = -1;
             withGameLockSafe([&]() {
-                reinterpret_cast<void(*)(void*, const uint32_t*, const float*)>(g_cs.pedInitFn)(s_swapPedDesc, &pk, mat);
-                *reinterpret_cast<uint16_t*>(s_swapPedDesc + 0x00) = 1;
-                *reinterpret_cast<uint32_t*>(s_swapPedDesc + 0x04) = 7;
-                s_swapPedDesc[0x08] = 6;
-                *reinterpret_cast<uint32_t*>(s_swapPedDesc + 0x60) = 0x01010100u;
-                s_swapPedDesc[0x64] = 1; s_swapPedDesc[0x6D] = 1; s_swapPedDesc[0x73] = 1;
-                *reinterpret_cast<uint32_t*>(s_swapPedDesc + 0x154) = 0;
-                s_swapPedDesc[0x158] = 0;
+                reinterpret_cast<void(*)(void*, const uint32_t*, const float*)>(g_cs.pedInitFn)(desc, &pk, mat);
+                *reinterpret_cast<uint16_t*>(desc + 0x00) = 1;
+                *reinterpret_cast<uint32_t*>(desc + 0x04) = 7;
+                desc[0x08] = 6;
+                *reinterpret_cast<uint32_t*>(desc + 0x60) = 0x01010100u;
+                desc[0x64] = 1; desc[0x6D] = 1; desc[0x73] = 1;
+                *reinterpret_cast<uint32_t*>(desc + 0x154) = 0;
+                desc[0x158] = 0;
                 using PedQueueFn = int(*)(void*, void*, void*, void*, uint16_t, void*);
-                reinterpret_cast<PedQueueFn>(g_cs.pedQueueFn)(s_swapNoCb, s_swapNoCb, s_swapNoCb, s_swapPedDesc, static_cast<uint16_t>(1), s_swapNoCb);
+                qRet = reinterpret_cast<PedQueueFn>(g_cs.pedQueueFn)(s_swapNoCb, s_swapNoCb, s_swapNoCb, desc, static_cast<uint16_t>(1), s_swapNoCb);
             });
-            {
+            if (qRet < 0) {
+                releaseSwapStream(true);
+                g_swap.phase = SwapPhase::Idle;
+                pushToast("CharSwap queue rejected by engine");
+            } else {
                 char logBuf[160]{};
                 std::snprintf(logBuf, sizeof(logBuf), "[ShadesMenu] CharSwap queued ped (prePtrs=%d preGuids=%d) at (%.1f, %.1f, %.1f)",
                     prePtrN, preN, g_swap.spawnPos.x, g_swap.spawnPos.y, g_swap.spawnPos.z);
                 shviLog(logBuf);
+                g_swap.phase = SwapPhase::WaitingPed;
+                g_swap.ticks = 0;
             }
-            g_swap.phase = SwapPhase::WaitingPed;
-            g_swap.ticks = 0;
         } else if (g_swap.ticks > 180) {
             releaseSwapStream();
             g_swap.phase = SwapPhase::Idle;
@@ -461,7 +499,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             g_swap.phase = SwapPhase::Settling;
             g_swap.ticks = 0;
         } else if (g_swap.ticks > 360) {
-            releaseSwapStream();
+            releaseSwapStream(true);
             g_swap.phase = SwapPhase::Idle;
             shviLog("[ShadesMenu] CharSwap WaitingPed timed out after 360 ticks");
             pushToast("CharSwap ped creation timed out");

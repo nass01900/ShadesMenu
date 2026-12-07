@@ -1519,6 +1519,7 @@ inline void pushToast(const std::string& msg) {
 }
 
 void saveConfigIni(bool showToast = true);
+void requestConfigSave();
 void loadConfigIni();
 void resetStateDefaults();
 

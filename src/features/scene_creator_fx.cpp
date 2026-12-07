@@ -1369,14 +1369,32 @@ static bool saveJsonProject(const ShadesState& s, const std::string& path) {
 }
 
 static bool extractJsonFieldStr(const std::string& line, const char* key, std::string& out) {
-    std::string pat = std::string("\"") + key + "\":\"";
+    std::string pat = std::string("\"") + key + "\"";
     size_t p = line.find(pat);
     if (p == std::string::npos) return false;
-    p += pat.size();
-    size_t e = line.find('"', p);
-    if (e == std::string::npos) return false;
-    out = line.substr(p, e - p);
-    return true;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    if (p >= line.size() || line[p] != '"') return false;
+    ++p;
+    out.clear();
+    while (p < line.size()) {
+        char c = line[p++];
+        if (c == '\\' && p < line.size()) {
+            char esc = line[p++];
+            if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+            else if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else out.push_back(esc);
+        } else if (c == '"') {
+            return true;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
 }
 
 static float extractJsonFieldF(const std::string& line, const char* key, float defVal = 0.0f) {
@@ -1387,7 +1405,7 @@ static float extractJsonFieldF(const std::string& line, const char* key, float d
     while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
     char* end = nullptr;
     float v = std::strtof(line.c_str() + p, &end);
-    return (end == line.c_str() + p) ? defVal : v;
+    return (end == line.c_str() + p || !std::isfinite(v)) ? defVal : v;
 }
 
 static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerPed) {
@@ -1413,7 +1431,11 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
             uint32_t wHash = wh.empty() ? 0u : static_cast<uint32_t>(std::strtoul(wh.c_str(), nullptr, 16));
             uint32_t tHash = th.empty() ? 0u : static_cast<uint32_t>(std::strtoul(th.c_str(), nullptr, 16));
             meta_tuning::applyAtmosphereHashes(wHash, tHash, tcs);
-            s.v2WaterOffset = wo;
+            s.v2WaterOffset = std::clamp(wo, -50.0f, 100.0f);
+            {
+                std::lock_guard<std::mutex> lk(g_mutex);
+                g_state.v2WaterOffset = s.v2WaterOffset;
+            }
             continue;
         }
         if (sec == Root) {
@@ -2241,8 +2263,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         N::WORLD::SET_TIME_SCALE(s.worldTimeScale);
         g_prevSlowMo = 1.0f;
     }
+    static bool s_prevWeatherLock = false;
     if (s.sceneWeatherLock) {
         N::WEATHER::SET_WEATHER_LOCK(true);
+        s_prevWeatherLock = true;
+    } else if (s_prevWeatherLock) {
+        N::WEATHER::SET_WEATHER_LOCK(false);
+        s_prevWeatherLock = false;
     }
 
     // 5. Studio FreeCam (KB + Full XInput Controller + Quick-Place / Select / Freeze shortcuts!)
@@ -2581,7 +2608,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         : 0.0f;
 
     // Scene Studio 2.0: Catmull-Rom Camera Spline Sequencer Playback
-    if (g_seqPlaying && g_seqKeyframes.size() >= 2) {
+    if (g_seqPlaying && s.sceneStudioCam && g_seqKeyframes.size() >= 2) {
         float segDur = static_cast<float>(std::clamp(s.sceneSeqDurPerKf, 1, 20));
         float totalDur = segDur * static_cast<float>(g_seqKeyframes.size() - 1);
         g_seqPlayTime += 0.0167f;
@@ -3044,6 +3071,19 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (g_items[idx].kind != 4 && g_items[idx].ent.valid()) {
                 deleteEntitySafe(g_items[idx].ent);
             }
+            // Detach any children referencing delUid and prune stale undo/redo entries
+            for (auto& ch : g_items) {
+                if (ch.parentUid == delUid) {
+                    if (ch.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(ch.ent)) {
+                        N::ENTITY::DETACH_ENTITY(ch.ent, true, true);
+                    }
+                    ch.parentUid = 0;
+                }
+            }
+            g_undoStack.erase(std::remove_if(g_undoStack.begin(), g_undoStack.end(),
+                [delUid](const TransformUndoEntry& u) { return u.uid == delUid; }), g_undoStack.end());
+            g_redoStack.erase(std::remove_if(g_redoStack.begin(), g_redoStack.end(),
+                [delUid](const TransformUndoEntry& u) { return u.uid == delUid; }), g_redoStack.end());
             g_items.erase(g_items.begin() + idx);
             if (!g_items.empty() && s.sceneSelectedIdx >= (int)g_items.size()) {
                 s.sceneSelectedIdx = (int)g_items.size() - 1;
@@ -3379,6 +3419,9 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                     ++removed;
                 }
             }
+            if (g_items.empty()) s.sceneSelectedIdx = 0;
+            else if (s.sceneSelectedIdx >= (int)g_items.size()) s.sceneSelectedIdx = (int)g_items.size() - 1;
+            g_lastSelectedUid = -1;
             rebuildOutlinerLocked();
             pushToast("Cleared " + std::to_string(removed) + " scene PTFX emitter(s)");
             return true;
@@ -3970,8 +4013,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
             if (!pedPtr) return true;
             static constexpr uint32_t kStyles[6] = {
-                0u, E::rage::hashes::kLocoStyleA, E::rage::hashes::kLocoStyleB,
-                E::rage::hashes::kLocoStyleC, E::rage::hashes::kLocoStyleD, E::rage::hashes::kLocoStairs
+                0u, E::rage::hashes::kLocoStairs, E::rage::hashes::kLocoStyleA,
+                E::rage::hashes::kLocoStyleB, E::rage::hashes::kLocoStyleC, E::rage::hashes::kLocoStyleD
             };
             int mi = std::clamp(s.sceneNpcMoveIdx, 0, 5);
             if (mi == 0) E::rage::resetPedMovementStyle(pedPtr);
@@ -4007,6 +4050,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             const float sxy   = sel->scaleXY;
             const float sz    = sel->scaleZ;
             const int oldIdx  = std::clamp(s.sceneSelectedIdx, 0, static_cast<int>(g_items.size()) - 1);
+            const int oldUid  = g_items[oldIdx].uid;
+            if (g_scenScan.active && g_scenScan.uid == oldUid) g_scenScan.active = false;
             if (sel->ent.valid()) deleteEntitySafe(sel->ent);
             g_items.erase(g_items.begin() + oldIdx);
             int uid = queueSceneItem(2, newH32, newLbl, pos, rot, frz, inv, -1, -1, fac, rol, 0);
@@ -4015,19 +4060,27 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 s.sceneSelectedIdx = std::max(0, static_cast<int>(g_items.size()) - 1);
                 g_lastSelectedUid = -1;
                 pushToast("Swapped Animal Breed -> " + newLbl);
+            } else {
+                if (g_items.empty()) s.sceneSelectedIdx = 0;
+                else if (s.sceneSelectedIdx >= static_cast<int>(g_items.size())) s.sceneSelectedIdx = static_cast<int>(g_items.size()) - 1;
+                g_lastSelectedUid = -1;
+                rebuildOutlinerLocked();
+                pushToast("Animal breed swap failed (spawn queue busy)");
             }
             return true;
         }
         case ActionId::SceneAnimalPlayVocal: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel || sel->kind != 2 || !sel->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) return true;
-            static constexpr const char* kAniVocNames[7] = {
-                "ANIMAL_VOCAL_IDLE", "ANIMAL_VOCAL_ALERT", "ANIMAL_VOCAL_AGGRESSIVE",
-                "ANIMAL_VOCAL_ATTACK", "ANIMAL_VOCAL_PAIN", "ANIMAL_VOCAL_SCARED", "ANIMAL_VOCAL_CALL"
+            // Exact 1:1 alignment with wardrobe_morphs::animalVocalLabels() (13 verified GTA VI hashes)
+            static constexpr uint32_t kAniVocHashes[13] = {
+                0xD34E35C6u, 0xA8DC20C1u, 0x530EB520u, 0xDD01E784u, 0xC2A65A23u,
+                0x6273D2EDu, 0xE91F183Cu, 0xB695B5B5u, 0xD8AC1E3Au, 0xD1956683u,
+                0x891F66F7u, 0x71C21326u, 0x61F50DC0u
             };
-            int vi = std::clamp(s.sceneAnimalVocalIdx, 0, 6);
+            int vi = std::clamp(s.sceneAnimalVocalIdx, 0, 12);
             void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
-            bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, E::joaat(kAniVocNames[vi]));
+            bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
             pushToast(sel->label + (okV ? " vocal: " : " vocalized: ") + wardrobe_morphs::animalVocalLabels()[vi]);
             return true;
         }
@@ -4100,11 +4153,24 @@ void shutdown() {
     spawner::clearSceneSpawnQueue();
     if (g_prevStudioCam) {
         N::STREAMING::CLEAR_FOCUS();
+        Ped pl = N::PLAYER::PLAYER_PED_ID();
+        if (pl.valid() && N::ENTITY::DOES_ENTITY_EXIST(pl)) {
+            if (g_hasSavedPlayerPos) {
+                N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(pl, g_savedPlayerPos);
+            }
+            N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(pl, true, true);
+            N::ENTITY::SET_ENTITY_VISIBLE(pl, true);
+            N::ENTITY::FREEZE_ENTITY_POSITION(pl, false);
+        }
         g_prevStudioCam = false;
     }
+    N::WEATHER::SET_WEATHER_LOCK(false);
     if (std::fabs(g_prevSlowMo - 1.0f) > 0.02f) {
         N::WORLD::SET_TIME_SCALE(1.0f);
         g_prevSlowMo = 1.0f;
+    }
+    for (auto& it : g_items) {
+        if (it.kind != 4 && it.ent.valid()) deleteEntitySafe(it.ent);
     }
     g_items.clear();
     g_undoStack.clear();

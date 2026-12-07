@@ -10,7 +10,7 @@ import os
 import re
 import sys
 
-DEFAULT_SRC = r"C:\Users\nasim\.gemini\antigravity\brain\b1339729-5cb4-4654-9aed-d10b7ae444e7\scratch\vi-data"
+DEFAULT_SRC = os.environ.get("VI_DATA_DIR", "")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUT = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", "ScriptHookVI_v1.0_Public_Release", "scripts", "ShadesData"))
 
@@ -130,9 +130,9 @@ def build_world_pack(src_dir: str, out_dir: str):
         idx = int(e.get("index", exp_count))
         tag = clean(e.get("tag") or f"EXP_{idx}")
         h = parse_hex(e.get("hash"), tag)
-        rad = float(e.get("end_radius") or 5.0)
-        dmg = float(e.get("damage_at_centre") or 100.0)
-        frc = float(e.get("force_factor") or 10.0)
+        rad = float(e["end_radius"]) if e.get("end_radius") is not None else 5.0
+        dmg = float(e["damage_at_centre"]) if e.get("damage_at_centre") is not None else 100.0
+        frc = float(e["force_factor"]) if e.get("force_factor") is not None else 10.0
         lines.append(f"{idx}\t{h:08X}\t{tag}\t{rad:.2f}\t{dmg:.1f}\t{frc:.1f}")
         exp_count += 1
 
@@ -293,7 +293,7 @@ def build_objects_pack(src_dir: str, out_dir: str):
         arch = o.get("archetype") or {}
         bmin = arch.get("bb_min") or [-0.5, -0.5, 0.0]
         bmax = arch.get("bb_max") or [0.5, 0.5, 1.0]
-        lod = float(arch.get("lod_dist") or 60.0)
+        lod = float(arch["lod_dist"]) if arch.get("lod_dist") is not None else 60.0
         if len(bmin) < 3: bmin = [-0.5, -0.5, 0.0]
         if len(bmax) < 3: bmax = [0.5, 0.5, 1.0]
         lines.append(
@@ -353,6 +353,9 @@ def build_actors_pack(src_dir: str, out_dir: str):
 def main():
     src_dir = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SRC
     out_dir = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_OUT
+    if not src_dir or not os.path.isdir(src_dir):
+        print("Usage: python build_shades_data.py <vi-data-dir> [out-dir] (or set VI_DATA_DIR env var)", file=sys.stderr)
+        sys.exit(1)
     os.makedirs(out_dir, exist_ok=True)
     print(f"Building ShadesData packs from {src_dir} -> {out_dir}")
     build_world_pack(src_dir, out_dir)

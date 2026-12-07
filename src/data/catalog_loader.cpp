@@ -48,11 +48,18 @@ struct CatalogDb {
     std::vector<std::string> animCategories;
 };
 
+struct SafeCatalogThread {
+    std::thread t;
+    ~SafeCatalogThread() {
+        if (t.joinable()) t.detach();
+    }
+};
+
 static CatalogDb         g_db;
 static std::atomic<bool> g_started{ false };
 static std::atomic<bool> g_loaded{ false };
 static std::atomic<bool> g_cancel{ false };
-static std::thread       g_loaderThread;
+static SafeCatalogThread g_loaderThread;
 static char              g_status[128] = "Catalog pending...";
 
 // Minimal, zero-dependency, fast recursive-descent JSON reader
@@ -129,8 +136,14 @@ public:
         return false;
     }
 
-    void skipValue() {
+    void skipValue(int depth = 0) {
+        if (depth >= 64) {
+            if (p_ < end_) ++p_;
+            return;
+        }
         char c = peek();
+        if (c == '\0') return;
+        const char* before = p_;
         if (c == '"') {
             std::string dummy;
             readString(dummy);
@@ -138,19 +151,23 @@ public:
             consume('{');
             if (consume('}')) return;
             while (p_ < end_) {
+                const char* iterStart = p_;
                 std::string k;
                 if (!readString(k)) break;
                 consume(':');
-                skipValue();
+                skipValue(depth + 1);
                 if (!consume(',')) break;
+                if (p_ == iterStart) { ++p_; break; }
             }
             consume('}');
         } else if (c == '[') {
             consume('[');
             if (consume(']')) return;
             while (p_ < end_) {
-                skipValue();
+                const char* iterStart = p_;
+                skipValue(depth + 1);
                 if (!consume(',')) break;
+                if (p_ == iterStart) { ++p_; break; }
             }
             consume(']');
         } else {
@@ -158,6 +175,8 @@ public:
                    *p_ != ' ' && *p_ != '\t' && *p_ != '\r' && *p_ != '\n') {
                 ++p_;
             }
+            // Guarantee forward progress on unexpected closing delimiter so outer array loops never spin forever
+            if (p_ == before && p_ < end_) ++p_;
         }
     }
 
@@ -590,13 +609,13 @@ void startAsyncLoad() {
     if (!g_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
     g_cancel.store(false, std::memory_order_release);
     std::snprintf(g_status, sizeof(g_status), "Loading ShadesCatalog.json...");
-    g_loaderThread = std::thread(loaderWorker);
+    g_loaderThread.t = std::thread(loaderWorker);
 }
 
 void shutdown() {
     g_cancel.store(true, std::memory_order_release);
-    if (g_loaderThread.joinable()) {
-        g_loaderThread.join();
+    if (g_loaderThread.t.joinable()) {
+        g_loaderThread.t.join();
     }
 }
 

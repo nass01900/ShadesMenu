@@ -255,12 +255,20 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         syncRtToggle(s.gfxDisableRtGi, g_rt.rtGiFlagAddr, g_rt.giSaved, g_rt.giOrig, g_rt.giOffApplied);
     }
 
+    static bool s_prevHideHud = false;
     if (s.gfxHideHud) {
         N::HUD::_SET_SHOW_INFO_CARD(0, false);
         N::HUD::ENABLE_MOVIE_SUBTITLES(false);
         N::HUD::_UILOG_CLEAR_CACHED_OBJECTIVE();
         if (shviIsNativeAvailable(0xA0EBB943C300E693ULL)) shvi::invoke<void>(0xA0EBB943C300E693ULL, false); // DISPLAY_RADAR
         if (shviIsNativeAvailable(0xA6294919E56FF02AULL)) shvi::invoke<void>(0xA6294919E56FF02AULL, false); // DISPLAY_HUD
+        s_prevHideHud = true;
+    } else if (s_prevHideHud) {
+        N::HUD::_SET_SHOW_INFO_CARD(0, true);
+        N::HUD::ENABLE_MOVIE_SUBTITLES(true);
+        if (shviIsNativeAvailable(0xA0EBB943C300E693ULL)) shvi::invoke<void>(0xA0EBB943C300E693ULL, true);
+        if (shviIsNativeAvailable(0xA6294919E56FF02AULL)) shvi::invoke<void>(0xA6294919E56FF02AULL, true);
+        s_prevHideHud = false;
     }
     if (s.gfxThermalVision != g_prevThermal) {
         if (shviIsNativeAvailable(0x7E08924259E08CE0ULL)) {
@@ -275,11 +283,19 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     if (s.wpnNoRecoilSway) {
         N::CAMERA::STOP_GAMEPLAY_CAM_SHAKING(true);
     }
+    static bool s_prevWpnDmgMod = false;
     if (s.wpnOneHitKill || s.wpnNonLethal) {
         Hash curWpn = 0;
         if (N::WEAPON::GET_CURRENT_PED_WEAPON(playerPed, &curWpn) && curWpn != 0) {
             N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(playerPed, curWpn, s.wpnOneHitKill ? 10.0f : 0.05f);
         }
+        s_prevWpnDmgMod = true;
+    } else if (s_prevWpnDmgMod) {
+        Hash curWpn = 0;
+        if (N::WEAPON::GET_CURRENT_PED_WEAPON(playerPed, &curWpn) && curWpn != 0) {
+            N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(playerPed, curWpn, 1.0f);
+        }
+        s_prevWpnDmgMod = false;
     }
 
     if (g_triggerCooldown > 0) --g_triggerCooldown;
@@ -477,8 +493,19 @@ void shutdown() {
     }
     syncRtToggle(false, g_rt.rtReflFlagAddr, g_rt.reflSaved, g_rt.reflOrig, g_rt.reflOffApplied);
     syncRtToggle(false, g_rt.rtGiFlagAddr,   g_rt.giSaved,   g_rt.giOrig,   g_rt.giOffApplied);
+    if (g_prevThermal) {
+        if (shviIsNativeAvailable(0x7E08924259E08CE0ULL)) shvi::invoke<void>(0x7E08924259E08CE0ULL, false);
+        else N::GRAPHICS::SET_NIGHTVISION(false);
+        g_prevThermal = false;
+    }
     if (g_prevFreeCam) {
         N::STREAMING::CLEAR_FOCUS();
+        Ped pl = N::PLAYER::PLAYER_PED_ID();
+        if (pl.valid() && N::ENTITY::DOES_ENTITY_EXIST(pl)) {
+            N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(pl, true, true);
+            N::ENTITY::SET_ENTITY_VISIBLE(pl, true);
+            N::ENTITY::FREEZE_ENTITY_POSITION(pl, false);
+        }
         g_prevFreeCam = false;
     }
 }

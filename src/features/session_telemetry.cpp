@@ -14,6 +14,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -34,7 +35,7 @@ namespace {
 static std::mutex g_logMtx;
 static FILE*      g_fp = nullptr;
 static bool       g_opened = false;
-static bool       g_enabledCache = true;
+static std::atomic<bool> g_enabledCache{ false };
 static uint64_t   g_lastFlushMs = 0;
 
 // 1 Hz watcher state (zero work on 59 of every 60 ticks!)
@@ -215,46 +216,6 @@ static void readActiveImaps(std::unordered_map<uint64_t, uint8_t>& out) {
     }
 }
 
-// Lightweight one-shot snapshot of nearest entities (only called on SCRIPT_START or BUG_MARK!).
-static void logNearbyEntities(const char* reasonTag, Ped playerPed, Vec3 pPos, float maxDist, int maxItems) {
-    struct NearEnt { float dist; int type; uint64_t mh; Vec3 pos; };
-    std::vector<NearEnt> found;
-    found.reserve(32);
-    const float maxD2 = maxDist * maxDist;
-
-    if (!E::pools::isReady()) return;
-
-    static ShviGuid s_buf[256];
-    auto scan = [&](int type, int n) {
-        for (int i = 0; i < n; ++i) {
-            Entity e(s_buf[i]);
-            if (!e.valid() || e == Entity(playerPed) || !N::ENTITY::DOES_ENTITY_EXIST(e)) continue;
-            Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(e, false);
-            float dx = ep.x - pPos.x, dy = ep.y - pPos.y, dz = ep.z - pPos.z;
-            float d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 > maxD2) continue;
-            found.push_back(NearEnt{ std::sqrt(d2), type, N::ENTITY::GET_ENTITY_MODEL(e), ep });
-        }
-    };
-
-    // Stability: NEVER scan CObject pool here (minting hundreds of fwScriptGuid entries on transient map props
-    // churns GTA VI's internal allocator). Only scan nearby Peds & Vehicles on explicit BUG_MARK!
-    scan(1, E::pools::getAllPeds(s_buf, 64));
-    scan(2, E::pools::getAllVehicles(s_buf, 32));
-
-    std::sort(found.begin(), found.end(), [](const NearEnt& a, const NearEnt& b) { return a.dist < b.dist; });
-    int cap = std::min<int>(static_cast<int>(found.size()), maxItems);
-    for (int i = 0; i < cap; ++i) {
-        const auto& e = found[i];
-        const char* tStr = (e.type == 2) ? "VEH" : (e.type == 1 ? "PED" : "OBJ");
-        const char* nm = resolveQuickName(e.type, e.mh);
-        char line[220]{};
-        std::snprintf(line, sizeof(line), "%s name='%s' model=0x%llX dist=%.1fm pos=(%.1f,%.1f,%.1f)",
-            tStr, nm, static_cast<unsigned long long>(e.mh), e.dist, e.pos.x, e.pos.y, e.pos.z);
-        writeLine(reasonTag, line, false);
-    }
-}
-
 static void writeBugMark(const ShadesState& s, Ped playerPed, Vehicle veh, bool inVeh,
                          Vec3 pPos, float pHeadDeg, float tickMs) {
     ++g_bugMarkIdx;
@@ -424,7 +385,7 @@ static void dumpActiveScriptsNow(Vec3 pPos) {
 } // anonymous namespace
 
 void logAction(ActionId act, bool inVeh, Vec3 pPos, Hash curWep) {
-    if (!g_enabledCache || act == ActionId::None) return;
+    if (!g_enabledCache.load(std::memory_order_acquire) || act == ActionId::None) return;
     char buf[180]{};
     std::snprintf(buf, sizeof(buf), "actionId=%d inVeh=%d pos=(%.1f,%.1f,%.1f) wep=0x%08X",
         static_cast<int>(act), inVeh ? 1 : 0, pPos.x, pPos.y, pPos.z, (unsigned)curWep);
@@ -432,13 +393,13 @@ void logAction(ActionId act, bool inVeh, Vec3 pPos, Hash curWep) {
 }
 
 void logToast(const std::string& msg) {
-    if (!g_enabledCache || msg.empty()) return;
+    if (!g_enabledCache.load(std::memory_order_acquire) || msg.empty()) return;
     writeLine("TOAST", msg.c_str(), false);
 }
 
 void tick(const ShadesState& s, Ped playerPed, Vehicle veh, bool inVeh,
           Vec3 pPos, float pHeadDeg, float tickMs) {
-    g_enabledCache = s.sessionTelemetryLog;
+    g_enabledCache.store(s.sessionTelemetryLog, std::memory_order_release);
     if (!s.sessionTelemetryLog || !playerPed.valid()) return;
 
     // 1. Edge-triggered F10 Bug-Mark hotkey (skipped if user bound Extra Toggle Key to F10)
@@ -456,6 +417,7 @@ void tick(const ShadesState& s, Ped playerPed, Vehicle veh, bool inVeh,
     ++g_tickSamples;
 
     uint64_t nowMs = GetTickCount64();
+    if (g_lastPerfSummaryMs == 0) g_lastPerfSummaryMs = nowMs;
     if (tickMs > 12.0f && (nowMs - g_lastSpikeLogMs) >= 5000ULL) {
         g_lastSpikeLogMs = nowMs;
         char spBuf[160]{};
@@ -603,14 +565,18 @@ void tick(const ShadesState& s, Ped playerPed, Vehicle veh, bool inVeh,
 bool handleAction(ActionId act, const ShadesState& s, Ped playerPed,
                   Vehicle veh, bool inVeh, Vec3 pPos, float pHeadDeg, float tickMs) {
     switch (act) {
-        case ActionId::MarkBugSnapshot:
-            g_enabledCache = true;
+        case ActionId::MarkBugSnapshot: {
+            bool prev = g_enabledCache.exchange(true, std::memory_order_acq_rel);
             writeBugMark(s, playerPed, veh, inVeh, pPos, pHeadDeg, tickMs);
+            g_enabledCache.store(prev, std::memory_order_release);
             return true;
-        case ActionId::DumpActiveScripts:
-            g_enabledCache = true;
+        }
+        case ActionId::DumpActiveScripts: {
+            bool prev = g_enabledCache.exchange(true, std::memory_order_acq_rel);
             dumpActiveScriptsNow(pPos);
+            g_enabledCache.store(prev, std::memory_order_release);
             return true;
+        }
         default:
             return false;
     }
@@ -627,8 +593,21 @@ void shutdown() {
         g_fp = nullptr;
     }
     g_opened = false;
+    g_enabledCache.store(false, std::memory_order_release);
     g_scriptsPrimed = false;
     g_activeScripts.clear();
+    g_imapsPrimed = false;
+    g_activeImaps.clear();
+    g_prevInterior = -999999;
+    g_prevInVeh = false;
+    g_prevVehModel = 0;
+    g_prevWep = 0;
+    g_prevMusic = false;
+    g_prevWanted = -1;
+    g_tickSumMs = 0.0;
+    g_tickPeakMs = 0.0f;
+    g_tickSamples = 0;
+    g_lastPerfSummaryMs = 0;
 }
 
 } // namespace shades::features::telemetry

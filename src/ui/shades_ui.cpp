@@ -222,7 +222,7 @@ static void toggleBookmark(const char* lbl) {
         g_toasts.insert(g_toasts.begin(), ToastEntry{ std::string("Bookmarked: ") + lbl, 2.0f, 2.0f, 24.0f });
     }
     if (g_toasts.size() > 3) g_toasts.pop_back();
-    saveConfigIni(false);
+    requestConfigSave();
 }
 
 static void recordRecent(const char* lbl) {
@@ -256,6 +256,15 @@ static std::string vkToShortName(uint32_t vk) {
     return b;
 }
 
+static bool s_prevBindDown[256]{};
+static bool s_prevBindCap[256]{};
+
+static void syncBindCaptureKeys() {
+    for (int vk = 0; vk < 256; ++vk) {
+        s_prevBindCap[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+}
+
 static void setKeybind(const char* lbl, uint32_t vk) {
     if (!lbl || !lbl[0]) return;
     // Remove any existing bind for this label or this key
@@ -264,12 +273,13 @@ static void setKeybind(const char* lbl, uint32_t vk) {
     }), g_keybinds.end());
     if (vk != 0) {
         g_keybinds.push_back(KeybindEntry{ vk, lbl });
+        if (vk < 256) s_prevBindDown[vk] = true; // prevent instant fire on next frame while key is still held
         g_toasts.insert(g_toasts.begin(), ToastEntry{ "Bound [" + vkToShortName(vk) + "] -> " + lbl, 2.4f, 2.4f, 24.0f });
     } else {
         g_toasts.insert(g_toasts.begin(), ToastEntry{ std::string("Unbound key for: ") + lbl, 2.0f, 2.0f, 24.0f });
     }
     if (g_toasts.size() > 3) g_toasts.pop_back();
-    saveConfigIni(false);
+    requestConfigSave();
 }
 
 static MenuItem* findIndexedItemByLabel(const std::string& lbl, std::string* outPath = nullptr) {
@@ -296,7 +306,7 @@ static void indexItemsRec(std::vector<MenuItem>& list, const std::string& prefix
 static void rebuildGlobalIndex() {
     g_allIndexedItems.clear();
     for (auto& t : g_tabs) {
-        if (t.badge && (std::strcmp(t.badge, "SAVED") == 0 || std::strcmp(t.badge, "STUDIO") == 0)) continue;
+        if (t.badge && std::strcmp(t.badge, "SAVED") == 0) continue;
         indexItemsRec(t.items, t.shortLabel);
     }
 }
@@ -348,7 +358,6 @@ static void syncTypingKeyStates() {
 }
 
 static void pollGlobalCustomKeybinds(bool suppress) {
-    static bool s_prevBindDown[256]{};
     if (suppress) {
         for (const auto& kb : g_keybinds) {
             if (kb.vk < 256) s_prevBindDown[kb.vk] = (GetAsyncKeyState((int)kb.vk) & 0x8000) != 0;
@@ -2376,7 +2385,6 @@ static bool rowIsSection(const DisplayRow& r) {
 static uint32_t pollBindCaptureKey(bool& outCancelled, bool& outCleared) {
     outCancelled = false;
     outCleared = false;
-    static bool s_prevBindCap[256]{};
     auto hit = [](int vk) -> bool {
         bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
         bool fired = down && !s_prevBindCap[vk];
@@ -2497,7 +2505,11 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     }
 
     // ---- DEDICATED BESPOKE 4-ZONE DIRECTOR STUDIO WORKSPACE ----
-    if (menuOpen && g_state.sceneWorkspaceOpen) {
+    if (g_state.sceneWorkspaceOpen) {
+        if (!menuOpen) {
+            studio::onClose();
+            return;
+        }
         const bool padX = pad.connected && pad.pressed(shades::engine::gamepad::kBtnX);
         const bool padY = pad.connected && pad.pressed(shades::engine::gamepad::kBtnY);
         if (studio::renderStudioWorkspace(d, in, g_hud, dt, g_time, pad.connected, padX, padY)) {
@@ -2539,6 +2551,14 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     bool ddKeyboardOpenReq = false;
     const bool ddOpen = (g_ddItem != nullptr && g_ddItem->iPtr != nullptr && cyclerCount(*g_ddItem) > 0);
     if (g_ddItem && !ddOpen) closeDropdown();
+    if (ddOpen) {
+        int curCnt = cyclerCount(*g_ddItem);
+        bool stale = false;
+        for (int idx : g_ddFilteredIdx) {
+            if (idx < 0 || idx >= curCnt) { stale = true; break; }
+        }
+        if (stale) rebuildDropdownFilter();
+    }
     g_ddJustOpened = false;
 
     // Hotkey edge polling inside menu: F2 (Bookmark), F3 (Bind Key), / or Ctrl+F (Global Search)
@@ -2573,7 +2593,8 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             }
             const int fCnt = (int)g_ddFilteredIdx.size();
             const int step = in->navFast ? 5 : 1;
-            if (ddEsc || in->navBack) {
+            const bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
+            if (ddEsc || (in->navBack && !bsDown)) {
                 if (!g_ddFilterQuery.empty() && ddEsc) {
                     g_ddFilterQuery.clear();
                     rebuildDropdownFilter();
@@ -2657,6 +2678,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
                         }
                         if (f3Pressed && (cur.type == ItemType::Toggle || cur.type == ItemType::Action)) {
                             g_bindingItem = &cur;
+                            syncBindCaptureKeys();
                         }
                         float mult = in->navFast ? 4.0f : 1.0f;
                         const int cycCnt = (cur.type == ItemType::Cycler) ? cyclerCount(cur) : 0;
@@ -2725,10 +2747,10 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     float contentX = menuX, contentY = menuY, contentW = menuW;
     const bool hasPtr = (in->hasPointer != 0);
     const float mx = in->mouseX, my = in->mouseY;
-    const bool rawClicked = hasPtr && (in->mousePressed != 0);
+    const bool rawClicked = menuOpen && hasPtr && (in->mousePressed != 0);
     const bool modalOpen = ddOpen || (g_bindingItem != nullptr);
     const bool clicked = rawClicked && !modalOpen; // background clicks suppressed while dropdown/bind modal is open
-    if (!in->mouseDown) g_dragSlider = nullptr;
+    if (!menuOpen || !in->mouseDown || modalOpen) g_dragSlider = nullptr;
 
     // Total active toggles across all tabs (used in sidebar dock & headers)
     int totalActiveMods = 0;
@@ -3346,6 +3368,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             if (clicked && kHov) {
                 g_selIdx = i;
                 g_bindingItem = &it;
+                syncBindCaptureKeys();
                 bindConsumedClick = true;
             }
             bindExtraReserve = kw + 10.0f * sc;
@@ -3399,7 +3422,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
                 features::telemetry::logToast("[TOGGLE] " + tMsg);
             }
         } else if (it.type == ItemType::SliderFloat || it.type == ItemType::SliderInt) {
-            float barW = 86.0f * sc, barH = gtaStyle ? 3.5f * sc : 6.0f * sc, barX = rightX - barW, barY = ry + (ih - barH) * 0.5f;
+            float barW = 86.0f * sc, sBarH = gtaStyle ? 3.5f * sc : 6.0f * sc, barX = rightX - barW, barY = ry + (ih - sBarH) * 0.5f;
             float pct = 0.0f;
             char vBuf[32]{};
             if (it.type == ItemType::SliderFloat && it.fPtr) {
@@ -3413,12 +3436,12 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             drawTextRight(d, barX - 8.0f * sc, ry + (ih - 11.5f * sc) * 0.5f, 10.8f * sc,
                 darkOnWhite ? gtaInk : (gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.94f * ca) : col(th.accent2, 0.96f * ca)), vBuf);
             if (gtaStyle) {
-                d->fillRect(d->user, barX, barY, barW, barH, darkOnWhite ? colRgb(24/255.f, 12/255.f, 36/255.f, 0.22f * ca) : colRgb(1.0f, 1.0f, 1.0f, 0.24f * ca), 1.5f);
-                d->fillRect(d->user, barX, barY, std::max(3.0f, barW * pct), barH, darkOnWhite ? gtaInk : colRgb(1.0f, 1.0f, 1.0f, 0.96f * ca), 1.5f);
+                d->fillRect(d->user, barX, barY, barW, sBarH, darkOnWhite ? colRgb(24/255.f, 12/255.f, 36/255.f, 0.22f * ca) : colRgb(1.0f, 1.0f, 1.0f, 0.24f * ca), 1.5f);
+                d->fillRect(d->user, barX, barY, std::max(3.0f, barW * pct), sBarH, darkOnWhite ? gtaInk : colRgb(1.0f, 1.0f, 1.0f, 0.96f * ca), 1.5f);
                 d->fillRect(d->user, barX + barW * pct - 2.0f * sc, barY - 4.0f * sc, 4.0f * sc, 11.5f * sc, darkOnWhite ? gtaInk : colRgb(1.0f, 1.0f, 1.0f, ca), 1.0f);
             } else {
-                d->fillRect(d->user, barX, barY, barW, barH, col(th.surface, ca), 3.0f);
-                d->fillRect(d->user, barX, barY, std::max(4.0f, barW * pct), barH, col(th.accent, 0.96f * ca), 3.0f);
+                d->fillRect(d->user, barX, barY, barW, sBarH, col(th.surface, ca), 3.0f);
+                d->fillRect(d->user, barX, barY, std::max(4.0f, barW * pct), sBarH, col(th.accent, 0.96f * ca), 3.0f);
                 d->fillRect(d->user, barX + barW * pct - 5.0f * sc, barY - 3.5f * sc, 10.0f * sc, 13.0f * sc, col(th.text, ca), 3.5f);
             }
             if (rowClick) {

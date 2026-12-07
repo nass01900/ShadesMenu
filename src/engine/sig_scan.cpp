@@ -162,6 +162,7 @@ static bool discoverGameImage(ModuleRange& out) {
                 count = 0;
             } else {
                 count = needed / sizeof(HMODULE);
+                if (count > mods.size()) count = mods.size();
             }
         }
         // Pass 1A: Strict export/stamp/sig match across all loaded modules
@@ -308,13 +309,28 @@ const ModuleRange& mainModule() {
     return s_range;
 }
 
+static uintptr_t sehScanBytes(const uint8_t* base, size_t pos, size_t stop,
+                              const uint8_t* pBytes, const uint8_t* pMask, size_t n, uintptr_t start) {
+    __try {
+        for (size_t i = pos; i <= stop; ++i) {
+            bool match = true;
+            for (size_t j = 0; j < n; ++j) {
+                if (pMask[j] && base[i + j] != pBytes[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return start + i;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
+
 bool isReadable(uintptr_t addr, size_t len) {
-    if (addr < 0x10000ULL || len == 0) return false;
+    if (addr < 0x10000ULL || len == 0 || addr > (UINTPTR_MAX - len)) return false;
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    const DWORD prot = mbi.Protect & 0xFF;
-    if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+    if (!isPageReadable(mbi.State, mbi.Protect)) return false;
     const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     return (addr + len) <= regionEnd;
 }
@@ -369,19 +385,27 @@ uintptr_t scanRange(uintptr_t start, size_t len, const char* pattern) {
         const uintptr_t regEnd  = regBase + mbi.RegionSize;
         const size_t chunkEnd   = (regEnd > start + len) ? len : static_cast<size_t>(regEnd - start);
 
-        const DWORD prot = mbi.Protect & 0xFF;
-        const bool readable = (mbi.State == MEM_COMMIT) && prot != PAGE_NOACCESS && !(mbi.Protect & PAGE_GUARD);
+        const bool readable = isPageReadable(mbi.State, mbi.Protect);
         if (readable && chunkEnd >= n) {
             const size_t stop = (chunkEnd - n < limit) ? (chunkEnd - n) : limit;
-            for (size_t i = pos; i <= stop; ++i) {
-                bool match = true;
-                for (size_t j = 0; j < n; ++j) {
-                    if (pMask[j] && base[i + j] != pBytes[j]) {
-                        match = false;
-                        break;
+            if (pos <= stop) {
+                if (uintptr_t hit = sehScanBytes(base, pos, stop, pBytes, pMask, n, start)) {
+                    return hit;
+                }
+            }
+            // Check patterns straddling the boundary into the next contiguous readable region
+            if (n > 1 && chunkEnd < len) {
+                const size_t crossStart = (chunkEnd >= n - 1) ? (chunkEnd - (n - 1)) : 0;
+                const size_t crossStop  = (chunkEnd - 1 < limit) ? (chunkEnd - 1) : limit;
+                MEMORY_BASIC_INFORMATION nextMbi{};
+                if (crossStart <= crossStop &&
+                    VirtualQuery(base + chunkEnd, &nextMbi, sizeof(nextMbi)) != 0 &&
+                    isPageReadable(nextMbi.State, nextMbi.Protect))
+                {
+                    if (uintptr_t hit = sehScanBytes(base, crossStart, crossStop, pBytes, pMask, n, start)) {
+                        return hit;
                     }
                 }
-                if (match) return start + i;
             }
         }
         if (chunkEnd <= pos) break;

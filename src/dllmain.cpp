@@ -14,18 +14,17 @@ static std::atomic<int>  g_renderInFlight{ 0 };
 static std::atomic<int>  g_uiWarmupFrames{ 0 };
 
 static void safeOnRenderFrame(const NodDrawApi* draw, const NodInput* input, void* user) {
-    if (g_shuttingDown.load(std::memory_order_acquire)) return;
-    // Let ScriptHookVI's DX12 Present hook + Darner/DLSS Frame Gen settle for 30 frames
-    // before emitting the first overlay vertices & backbuffer RTV barrier.
-    if (g_uiWarmupFrames.load(std::memory_order_relaxed) < 30) {
-        g_uiWarmupFrames.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
     g_renderInFlight.fetch_add(1, std::memory_order_acq_rel);
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
-        shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::UiRender, [&]() {
-            shades::ui::onRenderFrame(draw, input, user);
-        });
+        // Let ScriptHookVI's DX12 Present hook + Darner/DLSS Frame Gen settle for 30 frames
+        // before emitting the first overlay vertices & backbuffer RTV barrier.
+        if (g_uiWarmupFrames.load(std::memory_order_relaxed) < 30) {
+            g_uiWarmupFrames.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::UiRender, [&]() {
+                shades::ui::onRenderFrame(draw, input, user);
+            });
+        }
     }
     g_renderInFlight.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -91,21 +90,24 @@ static void shadesScriptMain() {
     shades::engine::crash_shield::uninstall();
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         scriptRegister(hModule, &shadesScriptMain);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         // NEVER Sleep() or join threads under the Windows OS Loader Lock!
-        // shadesScriptMain() already drained UI, joined workers & restored state before FreeLibrary.
+        // During process termination (lpReserved != nullptr), other threads and
+        // dependent DLLs may already be torn down — skip cross-DLL teardown calls.
         g_shuttingDown.store(true, std::memory_order_release);
-        if (g_uiRegistered.exchange(false, std::memory_order_acq_rel)) {
-            if (shades::g_bridge && shades::g_bridge->unregisterUiCallback) {
-                shades::g_bridge->unregisterUiCallback(&safeOnRenderFrame);
+        if (lpReserved == nullptr) {
+            if (g_uiRegistered.exchange(false, std::memory_order_acq_rel)) {
+                if (shades::g_bridge && shades::g_bridge->unregisterUiCallback) {
+                    shades::g_bridge->unregisterUiCallback(&safeOnRenderFrame);
+                }
             }
+            shades::engine::crash_shield::uninstall();
+            scriptUnregister(hModule);
         }
-        shades::engine::crash_shield::uninstall();
-        scriptUnregister(hModule);
     }
     return TRUE;
 }

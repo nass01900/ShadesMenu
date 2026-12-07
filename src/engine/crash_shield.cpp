@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace shades::engine::crash_shield {
@@ -33,6 +34,7 @@ static const char* kSlotNames[(int)Slot::Count] = {
     "InventoryArmory",
     "WardrobeMorphs",
     "WorldMissions",
+    "MetaTuning",
     "VehCustomsV2",
     "UiRender"
 };
@@ -54,6 +56,7 @@ static constexpr int kNumVehGuards      = 3;
 
 static VehGuardSite          g_guards[kNumVehGuards]{};
 static PVOID                 g_vehHandle = nullptr;
+static std::mutex            g_vehMtx;
 static std::atomic<bool>     g_vehInstalled{ false };
 static std::atomic<uint32_t> g_vehTotalSaved{ 0 };
 static std::atomic<uint32_t> g_vehGuardHits[kNumVehGuards]{};
@@ -67,8 +70,8 @@ static std::atomic<uint32_t> g_sehTotalSaved{ 0 };
 static std::atomic<uint32_t> g_slotConsecFaults[(int)Slot::Count]{};
 static std::atomic<uint32_t> g_slotCleanTicks[(int)Slot::Count]{};
 static std::atomic<bool>     g_slotQuarantined[(int)Slot::Count]{};
+static std::mutex            g_summaryMtx;
 static char                  g_lastSummary[96] = "Active (0 faults blocked)";
-static bool                  g_lastSummaryDirty = false;
 
 static bool verifyBytesAt(uintptr_t addr, const uint8_t* expected, size_t len) {
     if (addr < 0x10000ULL) return false;
@@ -158,7 +161,7 @@ static bool callLockedSeh(uintptr_t lockObj, uintptr_t lockFn, uintptr_t unlockF
                           RawVoidFn fn, void* ctx, DWORD* outCode, uintptr_t* outAddr) {
     *outCode = 0;
     *outAddr = 0;
-    bool locked = false;
+    volatile bool locked = false;
     __try {
         if (lockFn && lockObj) {
             reinterpret_cast<LockFn>(lockFn)(reinterpret_cast<void*>(lockObj));
@@ -173,7 +176,15 @@ static bool callLockedSeh(uintptr_t lockObj, uintptr_t lockFn, uintptr_t unlockF
     } __except (
         (*outCode = GetExceptionCode(),
          *outAddr = reinterpret_cast<uintptr_t>(GetExceptionInformation()->ExceptionRecord->ExceptionAddress),
-         EXCEPTION_EXECUTE_HANDLER))
+         (*outCode == EXCEPTION_ACCESS_VIOLATION ||
+          *outCode == EXCEPTION_ILLEGAL_INSTRUCTION ||
+          *outCode == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+          *outCode == EXCEPTION_FLT_DIVIDE_BY_ZERO ||
+          *outCode == EXCEPTION_ARRAY_BOUNDS_EXCEEDED ||
+          *outCode == EXCEPTION_PRIV_INSTRUCTION ||
+          *outCode == EXCEPTION_IN_PAGE_ERROR)
+             ? EXCEPTION_EXECUTE_HANDLER
+             : EXCEPTION_CONTINUE_SEARCH))
     {
         if (locked && unlockFn && lockObj) {
             __try {
@@ -209,7 +220,8 @@ static void formatFaultLocation(uintptr_t addr, char* out, size_t cap) {
 } // anonymous namespace
 
 void install() {
-    if (g_vehInstalled.exchange(true)) return;
+    std::lock_guard<std::mutex> lk(g_vehMtx);
+    if (g_vehInstalled.load(std::memory_order_acquire)) return;
 
     const auto& gm = mainModule();
     int activeGuards = 0;
@@ -252,6 +264,7 @@ void install() {
     if (activeGuards > 0) {
         g_vehHandle = AddVectoredExceptionHandler(1u, &surgicalVehHandler);
     }
+    g_vehInstalled.store(true, std::memory_order_release);
 
     char buf[192]{};
     std::snprintf(buf, sizeof(buf),
@@ -262,12 +275,13 @@ void install() {
 }
 
 void uninstall() {
-    if (!g_vehInstalled.exchange(false)) return;
+    std::lock_guard<std::mutex> lk(g_vehMtx);
+    if (!g_vehInstalled.exchange(false, std::memory_order_acq_rel)) return;
+    for (int i = 0; i < kNumVehGuards; ++i) g_guards[i].active = false;
     if (g_vehHandle) {
         RemoveVectoredExceptionHandler(g_vehHandle);
         g_vehHandle = nullptr;
     }
-    for (int i = 0; i < kNumVehGuards; ++i) g_guards[i].active = false;
 }
 
 void resetQuarantine() {
@@ -318,9 +332,11 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
         static_cast<unsigned>(code), kSlotNames[idx], loc, consec);
     shviLog(logBuf);
 
-    std::snprintf(g_lastSummary, sizeof(g_lastSummary), "SEH %s (0x%08X @ %s)",
-        kSlotNames[idx], static_cast<unsigned>(code), loc);
-    g_lastSummaryDirty = true;
+    {
+        std::lock_guard<std::mutex> lk(g_summaryMtx);
+        std::snprintf(g_lastSummary, sizeof(g_lastSummary), "SEH %s (0x%08X @ %s)",
+            kSlotNames[idx], static_cast<unsigned>(code), loc);
+    }
 
     // Auto-quarantine recurring tick faults (never permanently quarantine Actions or UiRender unless 8x)
     uint32_t limit = (slot == Slot::Actions) ? 999u : ((slot == Slot::UiRender) ? 8u : (uint32_t)kMaxConsecutiveFaults);
@@ -352,9 +368,11 @@ bool runLockedRaw(uintptr_t lockObj, uintptr_t lockFn, uintptr_t unlockFn, RawVo
         "[ShadesMenu] CrashShield SEH caught locked fault 0x%08X @ %s (game lock safely released!)",
         static_cast<unsigned>(code), loc);
     shviLog(logBuf);
-    std::snprintf(g_lastSummary, sizeof(g_lastSummary), "LockedSEH 0x%08X @ %s",
-        static_cast<unsigned>(code), loc);
-    g_lastSummaryDirty = true;
+    {
+        std::lock_guard<std::mutex> lk(g_summaryMtx);
+        std::snprintf(g_lastSummary, sizeof(g_lastSummary), "LockedSEH 0x%08X @ %s",
+            static_cast<unsigned>(code), loc);
+    }
     return false;
 }
 
@@ -372,7 +390,10 @@ void pumpLogsAndHud(HudSnapshot& snap) {
                     "[ShadesMenu] CrashShield VEH prevented crash #%u at %s — kept running!",
                     hits, g_guards[i].name);
                 shviLog(logBuf);
-                std::snprintf(g_lastSummary, sizeof(g_lastSummary), "VEH %s (%ux)", g_guards[i].name, hits);
+                {
+                    std::lock_guard<std::mutex> lk(g_summaryMtx);
+                    std::snprintf(g_lastSummary, sizeof(g_lastSummary), "VEH %s (%ux)", g_guards[i].name, hits);
+                }
                 if (prev == 0u) {
                     shades::pushToast(std::string("Crash Shield prevented engine crash (") + g_guards[i].name + ")!");
                 }
@@ -383,8 +404,10 @@ void pumpLogsAndHud(HudSnapshot& snap) {
     uint32_t total = g_vehTotalSaved.load(std::memory_order_relaxed) +
                      g_sehTotalSaved.load(std::memory_order_relaxed);
     snap.crashShieldSaved = static_cast<int>(total);
-    std::snprintf(snap.crashShieldLast, sizeof(snap.crashShieldLast), "%s", g_lastSummary);
-    (void)g_lastSummaryDirty;
+    {
+        std::lock_guard<std::mutex> lk(g_summaryMtx);
+        std::snprintf(snap.crashShieldLast, sizeof(snap.crashShieldLast), "%s", g_lastSummary);
+    }
 }
 
 } // namespace shades::engine::crash_shield

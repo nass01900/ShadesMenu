@@ -369,6 +369,7 @@ inline void requestModel(uint32_t modelHash) noexcept {
 inline void requestImap(uint64_t imapHash64) noexcept {
     if (imapHash64 != 0ULL && shviIsNativeAvailable(hash::REQUEST_IMAP)) {
         shades::engine::ScriptCtxGuard ctx;
+        if (!ctx.active()) return;
         shvi::invoke<void>(hash::REQUEST_IMAP, imapHash64);
     }
 }
@@ -376,6 +377,7 @@ inline void requestImap(uint64_t imapHash64) noexcept {
 inline void removeImap(uint64_t imapHash64) noexcept {
     if (imapHash64 != 0ULL && shviIsNativeAvailable(hash::REMOVE_IMAP)) {
         shades::engine::ScriptCtxGuard ctx;
+        if (!ctx.active()) return;
         shvi::invoke<void>(hash::REMOVE_IMAP, imapHash64);
     }
 }

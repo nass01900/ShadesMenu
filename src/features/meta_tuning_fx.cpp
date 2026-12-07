@@ -103,7 +103,7 @@ static bool parseSimpleJsonFloat(const std::string& body, const char* key, float
     while (*p == ' ' || *p == '\t') ++p;
     char* end = nullptr;
     float v = std::strtof(p, &end);
-    if (end == p) return false;
+    if (end == p || !std::isfinite(v)) return false;
     outVal = v;
     return true;
 }
@@ -119,13 +119,49 @@ static bool parseSimpleJsonHex(const std::string& body, const char* key, uint32_
     std::string pat = std::string("\"") + key + "\"";
     size_t pos = body.find(pat);
     if (pos == std::string::npos) return false;
-    pos = body.find('"', pos + pat.size() + 1);
+    pos = body.find(':', pos + pat.size());
     if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) ++pos;
+    if (pos >= body.size() || body[pos] != '"') return false;
     size_t endQ = body.find('"', pos + 1);
     if (endQ == std::string::npos) return false;
     std::string hex = body.substr(pos + 1, endQ - pos - 1);
     outVal = static_cast<uint32_t>(std::strtoul(hex.c_str(), nullptr, 16));
     return true;
+}
+
+static void syncMetaHandlingToGlobal(const ShadesState& s) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    g_state.metaVehLiveEnabled = s.metaVehLiveEnabled;
+    g_state.metaVehGripMult    = s.metaVehGripMult;
+    g_state.metaVehTopSpeedMod = s.metaVehTopSpeedMod;
+    g_state.metaVehTransSpeed  = s.metaVehTransSpeed;
+    g_state.metaVehFlatMaxVel  = s.metaVehFlatMaxVel;
+    g_state.metaVehGravity     = s.metaVehGravity;
+    g_state.metaVehAccelBoost  = s.metaVehAccelBoost;
+    g_state.metaVehBrakeBoost  = s.metaVehBrakeBoost;
+    g_state.metaVehDownforce   = s.metaVehDownforce;
+    g_state.metaVehDriftSlip   = s.metaVehDriftSlip;
+    g_state.vehInvincible      = s.vehInvincible;
+}
+
+static void syncMetaWeaponToGlobal(const ShadesState& s) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    g_state.metaWepLiveEnabled  = s.metaWepLiveEnabled;
+    g_state.metaWepDamageMult   = s.metaWepDamageMult;
+    g_state.metaWepFireRateMult = s.metaWepFireRateMult;
+    g_state.metaWepKnockback    = s.metaWepKnockback;
+    g_state.metaWepSpreadFloor  = s.metaWepSpreadFloor;
+    g_state.metaWepNoRecoil     = s.metaWepNoRecoil;
+    g_state.metaWepProjModeIdx  = s.metaWepProjModeIdx;
+}
+
+static void syncMetaAtmoToGlobal(const ShadesState& s) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    g_state.metaTimecycleStrength = s.metaTimecycleStrength;
+    g_state.v2WaterOffset         = s.v2WaterOffset;
+    g_state.v2SeaState            = s.v2SeaState;
 }
 
 static void rebuildWeatherFilter(int catIdx, int& idxRef) {
@@ -284,7 +320,17 @@ static bool loadHandlingPresetJson(ShadesState& s) {
     parseSimpleJsonFloat(body, "brakeBoost", s.metaVehBrakeBoost);
     parseSimpleJsonFloat(body, "downforce", s.metaVehDownforce);
     parseSimpleJsonFloat(body, "driftSlip", s.metaVehDriftSlip);
+    s.metaVehGripMult    = std::clamp(s.metaVehGripMult, 0.1f, 8.0f);
+    s.metaVehTopSpeedMod = std::clamp(s.metaVehTopSpeedMod, 0.2f, 8.0f);
+    s.metaVehTransSpeed  = std::clamp(s.metaVehTransSpeed, 0.2f, 8.0f);
+    s.metaVehFlatMaxVel  = std::clamp(s.metaVehFlatMaxVel, 0.0f, 300.0f);
+    s.metaVehGravity     = std::clamp(s.metaVehGravity, -30.0f, 50.0f);
+    s.metaVehAccelBoost  = std::clamp(s.metaVehAccelBoost, 0.0f, 60.0f);
+    s.metaVehBrakeBoost  = std::clamp(s.metaVehBrakeBoost, 0.5f, 10.0f);
+    s.metaVehDownforce   = std::clamp(s.metaVehDownforce, 0.0f, 60.0f);
+    s.metaVehDriftSlip   = std::clamp(s.metaVehDriftSlip, 0.0f, 5.0f);
     s.metaVehLiveEnabled = true;
+    syncMetaHandlingToGlobal(s);
     return true;
 }
 
@@ -319,7 +365,13 @@ static bool loadWeaponPresetJson(ShadesState& s) {
     int nr = 0;
     if (parseSimpleJsonInt(body, "noRecoil", nr)) s.metaWepNoRecoil = (nr != 0);
     parseSimpleJsonInt(body, "projModeIdx", s.metaWepProjModeIdx);
+    s.metaWepDamageMult   = std::clamp(s.metaWepDamageMult, 0.05f, 50.0f);
+    s.metaWepFireRateMult = std::clamp(s.metaWepFireRateMult, 0.2f, 20.0f);
+    s.metaWepKnockback    = std::clamp(s.metaWepKnockback, 0.0f, 120.0f);
+    s.metaWepSpreadFloor  = std::clamp(s.metaWepSpreadFloor, 0.0f, 2.0f);
+    s.metaWepProjModeIdx  = std::clamp(s.metaWepProjModeIdx, 0, 6);
     s.metaWepLiveEnabled = true;
+    syncMetaWeaponToGlobal(s);
     return true;
 }
 
@@ -355,15 +407,19 @@ static bool loadAtmoPresetJson(ShadesState& s) {
     parseSimpleJsonFloat(body, "timecycleStrength", s.metaTimecycleStrength);
     parseSimpleJsonFloat(body, "waterOffset", s.v2WaterOffset);
     parseSimpleJsonInt(body, "seaState", s.v2SeaState);
+    s.metaTimecycleStrength = std::clamp(s.metaTimecycleStrength, 0.0f, 5.0f);
+    s.v2WaterOffset = std::clamp(s.v2WaterOffset, -50.0f, 100.0f);
+    s.v2SeaState = std::clamp(s.v2SeaState, 0, 12);
+    syncMetaAtmoToGlobal(s);
     applyAtmosphereHashes(wh, th, s.metaTimecycleStrength);
     return true;
 }
 
 static Vec3 camForwardVec() {
+    // GTA VI GET_GAMEPLAY_CAM_ROT(2) already returns radians (pitch=x, yaw=z)
     Vec3 rot = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);
-    constexpr float kD2R = 3.1415926535f / 180.0f;
-    float pitch = rot.x * kD2R;
-    float yaw   = rot.z * kD2R;
+    float pitch = rot.x;
+    float yaw   = rot.z;
     float cp    = std::cos(pitch);
     return Vec3{ -std::sin(yaw) * cp, std::cos(yaw) * cp, std::sin(pitch), 0.0f };
 }
@@ -499,6 +555,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
         if (shooting && (s.metaWepProjModeIdx > 0 || s.metaWepKnockback > 0.5f || s.metaWepFireRateMult > 1.05f)) {
             Entity aimed{};
             bool hasAimed = N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) &&
+                            aimed.valid() &&
                             N::ENTITY::DOES_ENTITY_EXIST(aimed);
             Vec3 hitPos{};
             if (hasAimed) {
@@ -575,6 +632,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             void* vp = inVeh ? R::getCurrentVehicle() : nullptr;
             if (!vp) { pushToast("Enter a vehicle first"); return true; }
             s.metaVehLiveEnabled = true;
+            syncMetaHandlingToGlobal(s);
             bool ok = M::writeVehLiveHandling(vp, s.metaVehGripMult, s.metaVehTopSpeedMod,
                                               s.metaVehTransSpeed, s.metaVehFlatMaxVel, s.metaVehGravity);
             pushToast(ok ? "Applied live CHandlingData tuning" : "Handling write failed");
@@ -591,6 +649,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehBrakeBoost  = 1.0f;
             s.metaVehDownforce   = 0.0f;
             s.metaVehDriftSlip   = 0.0f;
+            syncMetaHandlingToGlobal(s);
             void* vp = inVeh ? R::getCurrentVehicle() : nullptr;
             if (vp) M::resetVehHandlingToStock(vp);
             pushToast("Vehicle handling restored to exact stock");
@@ -601,6 +660,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehGripMult = 0.42f; s.metaVehTopSpeedMod = 1.35f; s.metaVehTransSpeed = 1.25f;
             s.metaVehFlatMaxVel = 0.0f; s.metaVehGravity = 9.8f; s.metaVehAccelBoost = 8.0f;
             s.metaVehBrakeBoost = 1.4f; s.metaVehDownforce = 2.0f; s.metaVehDriftSlip = 1.65f;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: Street Drift active");
             return true;
         }
@@ -609,6 +669,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehGripMult = 3.2f; s.metaVehTopSpeedMod = 2.2f; s.metaVehTransSpeed = 1.8f;
             s.metaVehFlatMaxVel = 115.0f; s.metaVehGravity = 16.5f; s.metaVehAccelBoost = 16.0f;
             s.metaVehBrakeBoost = 3.0f; s.metaVehDownforce = 22.0f; s.metaVehDriftSlip = 0.0f;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: F1 Aero Downforce active");
             return true;
         }
@@ -617,6 +678,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehGripMult = 2.4f; s.metaVehTopSpeedMod = 3.8f; s.metaVehTransSpeed = 2.8f;
             s.metaVehFlatMaxVel = 180.0f; s.metaVehGravity = 13.0f; s.metaVehAccelBoost = 28.0f;
             s.metaVehBrakeBoost = 3.5f; s.metaVehDownforce = 18.0f; s.metaVehDriftSlip = 0.0f;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: Hypercar 400 MPH active");
             return true;
         }
@@ -625,6 +687,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehGripMult = 0.85f; s.metaVehTopSpeedMod = 1.2f; s.metaVehTransSpeed = 1.1f;
             s.metaVehFlatMaxVel = 0.0f; s.metaVehGravity = 1.62f; s.metaVehAccelBoost = 6.0f;
             s.metaVehBrakeBoost = 1.0f; s.metaVehDownforce = 0.0f; s.metaVehDriftSlip = 0.0f;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: Moon Buggy (1.62 m/s^2) active");
             return true;
         }
@@ -633,6 +696,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehGripMult = 1.0f; s.metaVehTopSpeedMod = 1.5f; s.metaVehTransSpeed = 1.2f;
             s.metaVehFlatMaxVel = 0.0f; s.metaVehGravity = 0.0f; s.metaVehAccelBoost = 10.0f;
             s.metaVehBrakeBoost = 1.5f; s.metaVehDownforce = 0.0f; s.metaVehDriftSlip = 0.0f;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: Zero-G Hover active");
             return true;
         }
@@ -642,6 +706,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaVehFlatMaxVel = 0.0f; s.metaVehGravity = 22.0f; s.metaVehAccelBoost = 14.0f;
             s.metaVehBrakeBoost = 3.0f; s.metaVehDownforce = 25.0f; s.metaVehDriftSlip = 0.0f;
             s.vehInvincible = true;
+            syncMetaHandlingToGlobal(s);
             pushToast("Handling Preset: Heavy Tank active");
             return true;
         }
@@ -658,6 +723,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
 
         case ActionId::MetaWeaponApply: {
             s.metaWepLiveEnabled = true;
+            syncMetaWeaponToGlobal(s);
             Hash hw = 0u;
             N::WEAPON::GET_CURRENT_PED_WEAPON(player, &hw);
             if (hw != 0u) N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(player, hw, s.metaWepDamageMult);
@@ -673,6 +739,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             s.metaWepSpreadFloor  = 1.0f;
             s.metaWepNoRecoil     = false;
             s.metaWepProjModeIdx  = 0;
+            syncMetaWeaponToGlobal(s);
             Hash hw = 0u;
             N::WEAPON::GET_CURRENT_PED_WEAPON(player, &hw);
             if (hw != 0u) N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(player, hw, 1.0f);
@@ -683,24 +750,28 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
         case ActionId::MetaWeaponPresetLaser: {
             s.metaWepLiveEnabled = true; s.metaWepDamageMult = 2.5f; s.metaWepFireRateMult = 2.0f;
             s.metaWepSpreadFloor = 0.0f; s.metaWepNoRecoil = true; s.metaWepKnockback = 0.0f; s.metaWepProjModeIdx = 0;
+            syncMetaWeaponToGlobal(s);
             pushToast("Weapon Preset: Laser Beam (Zero Spread/Recoil)");
             return true;
         }
         case ActionId::MetaWeaponPresetMinigun: {
             s.metaWepLiveEnabled = true; s.metaWepDamageMult = 1.5f; s.metaWepFireRateMult = 6.0f;
             s.metaWepSpreadFloor = 0.2f; s.metaWepNoRecoil = true; s.metaWepKnockback = 8.0f; s.metaWepProjModeIdx = 1;
+            syncMetaWeaponToGlobal(s);
             pushToast("Weapon Preset: Explosive Minigun active");
             return true;
         }
         case ActionId::MetaWeaponPresetRailgun: {
             s.metaWepLiveEnabled = true; s.metaWepDamageMult = 15.0f; s.metaWepFireRateMult = 1.5f;
             s.metaWepSpreadFloor = 0.0f; s.metaWepNoRecoil = true; s.metaWepKnockback = 40.0f; s.metaWepProjModeIdx = 3;
+            syncMetaWeaponToGlobal(s);
             pushToast("Weapon Preset: Railgun Sniper active");
             return true;
         }
         case ActionId::MetaWeaponPresetKnockback: {
             s.metaWepLiveEnabled = true; s.metaWepDamageMult = 0.2f; s.metaWepFireRateMult = 2.0f;
             s.metaWepSpreadFloor = 0.1f; s.metaWepNoRecoil = true; s.metaWepKnockback = 55.0f; s.metaWepProjModeIdx = 6;
+            syncMetaWeaponToGlobal(s);
             pushToast("Weapon Preset: Kinetic Knockback Cannon active");
             return true;
         }
@@ -820,7 +891,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
                 if (const auto* info = SD::findObjectByHash(h)) zOff = -info->minZ;
                 pos.z = gz + zOff;
             }
-            bool queued = spawner::enqueueSceneSpawn(3, h, pos, N::ENTITY::GET_ENTITY_HEADING(player), 0, nullptr);
+            float headingDeg = N::ENTITY::GET_ENTITY_HEADING(player) * 57.2957795f;
+            bool queued = spawner::enqueueSceneSpawn(3, h, pos, headingDeg, 0, nullptr);
             pushToast(queued ? ("Spawning BBox Prop: " + nm) : ("Prop not in live pool: " + nm));
             return true;
         }
@@ -840,6 +912,17 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
 
 void shutdown() {
     M::resetAllToStock();
+    Ped p = N::PLAYER::PLAYER_PED_ID();
+    if (p.valid()) {
+        Hash hw = 0u;
+        N::WEAPON::GET_CURRENT_PED_WEAPON(p, &hw);
+        if (hw != 0u) N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(p, hw, 1.0f);
+    }
+    N::PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER(0, 1.0f);
+    if (g_activeTcHash != 0u) {
+        N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
+        g_activeTcHash = 0u;
+    }
 }
 
 } // namespace shades::features::meta_tuning

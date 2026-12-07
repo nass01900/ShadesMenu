@@ -343,18 +343,23 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player) {
     // Async streaming for 113 catalog animations
     if (g_pendingAnimDict != 0) {
         shades::engine::ScriptCtxGuard ctx;
-        if (N::STREAMING::HAS_ANIM_DICT_LOADED(g_pendingAnimDict)) {
-            if (!g_pendingAnimUpper) N::PED::CLEAR_PED_TASKS(player, false);
-            uint64_t flags = (g_pendingAnimLoop ? 1ULL : 0ULL) | (g_pendingAnimUpper ? 48ULL : 0ULL);
-            N::PED::TASK_PLAY_ANIM(player, g_pendingAnimDict, g_pendingAnimClip, 0.25f, 0.25f, -1, flags, 0.0f, 1.0f);
-            g_activeAnimDict = g_pendingAnimDict;
-            g_pendingAnimDict = 0;
-            pushToast("Animation playing!");
-        } else if (++g_pendingAnimTries >= 180) {
-            g_pendingAnimDict = 0;
-            pushToast("Animation stream timed out");
-        } else if ((g_pendingAnimTries % 30) == 0) {
-            N::STREAMING::REQUEST_ANIM_DICT(g_pendingAnimDict);
+        if (ctx.active()) {
+            if (N::STREAMING::HAS_ANIM_DICT_LOADED(g_pendingAnimDict)) {
+                if (!g_pendingAnimUpper) N::PED::CLEAR_PED_TASKS(player, false);
+                uint64_t flags = (g_pendingAnimLoop ? 1ULL : 0ULL) | (g_pendingAnimUpper ? 48ULL : 0ULL);
+                N::PED::TASK_PLAY_ANIM(player, g_pendingAnimDict, g_pendingAnimClip, 0.25f, 0.25f, -1, flags, 0.0f, 1.0f);
+                if (g_activeAnimDict != 0 && g_activeAnimDict != g_pendingAnimDict) {
+                    N::STREAMING::REMOVE_ANIM_DICT(g_activeAnimDict);
+                }
+                g_activeAnimDict = g_pendingAnimDict;
+                g_pendingAnimDict = 0;
+                pushToast("Animation playing!");
+            } else if (++g_pendingAnimTries >= 180) {
+                g_pendingAnimDict = 0;
+                pushToast("Animation stream timed out");
+            } else if ((g_pendingAnimTries % 30) == 0) {
+                N::STREAMING::REQUEST_ANIM_DICT(g_pendingAnimDict);
+            }
         }
     }
 }
@@ -454,30 +459,36 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             std::string line;
             int itemsLoaded = 0;
             g_appliedWardrobeHashes.clear();
+            s.v2MorphValues.fill(0.0f);
+            const auto& morphs = catalog::bodyMorphs();
             while (std::getline(ifs, line)) {
                 std::istringstream iss(line);
                 std::string kind;
                 iss >> kind;
                 if (kind == "item") {
                     uint32_t h = 0;
-                    iss >> std::hex >> h;
-                    if (h != 0) {
+                    if ((iss >> std::hex >> h) && h != 0 && itemsLoaded < 32) {
                         R::streamAndApplyMetapedItem(localPed, h, 0u, true);
                         g_appliedWardrobeHashes.push_back(h);
                         ++itemsLoaded;
                     }
                 } else if (kind == "morph") {
                     size_t idx = 0; float val = 0.0f;
-                    iss >> idx >> val;
-                    if (idx < s.v2MorphValues.size()) s.v2MorphValues[idx] = val;
+                    if ((iss >> idx >> val) && std::isfinite(val) && idx < s.v2MorphValues.size()) {
+                        float lo = -1.0f, hi = 1.0f;
+                        if (idx < morphs.size()) { lo = morphs[idx].minVal; hi = morphs[idx].maxVal; }
+                        s.v2MorphValues[idx] = std::clamp(val, lo, hi);
+                    }
                 } else if (kind == "scale") {
                     float sc = 1.0f;
-                    iss >> sc;
-                    s.v2PedScale = std::clamp(sc, 0.5f, 2.0f);
-                    R::setPedMetabolismScale(localPed, s.v2PedScale);
+                    if ((iss >> sc) && std::isfinite(sc)) {
+                        s.v2PedScale = std::clamp(sc, 0.5f, 2.0f);
+                        R::setPedMetabolismScale(localPed, s.v2PedScale);
+                    }
                 }
             }
             applyAllStoredMorphs(localPed, s);
+            g_prevMorphIdx = -1;
             {
                 std::lock_guard<std::mutex> lk(g_mutex);
                 g_state.v2MorphValues = s.v2MorphValues;

@@ -354,6 +354,7 @@ static bool playBankClip(Bank bank, float volume01) {
     MMRESULT mr1 = waveOutPrepareHeader(hwo, &v.hdr, sizeof(WAVEHDR));
     MMRESULT mr2 = (mr1 == MMSYSERR_NOERROR) ? waveOutWrite(hwo, &v.hdr, sizeof(WAVEHDR)) : mr1;
     if (mr2 != MMSYSERR_NOERROR) {
+        if (mr1 == MMSYSERR_NOERROR) waveOutUnprepareHeader(hwo, &v.hdr, sizeof(WAVEHDR));
         waveOutClose(hwo);
         v.scaledPcm.clear();
         return PlaySoundA(clip.fullPath.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != FALSE;
@@ -1347,7 +1348,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 return true;
             }
             E::ScriptCtxGuard ctx;
-            N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(playerPed, data::kLoadoutKits[0].hash);
+            N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(playerPed, data::kLoadoutKits[7].hash); // Sidearm
+            N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(playerPed, data::kLoadoutKits[2].hash); // Shotgun
             N::WEAPON::SET_PED_INFINITE_AMMO_ALL(playerPed, true);
             playBankClip(Bank::Combat, s.arthurAudioVol);
             pushToast("Equipped Arthur Outlaw Loadout!");
@@ -1366,12 +1368,14 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
 }
 
 void shutdown() {
+    spawner::cancelQueuedByCallback(&onHorseSpawnComplete);
     if (g_morphedAsHorse) {
         static ShadesState dummy;
         dummy = ShadesState{};
         exitHorseMorph(dummy, true);
     }
     stopAllVoices();
+    PlaySoundA(nullptr, nullptr, 0);
 }
 
 } // namespace shades::features::arthur

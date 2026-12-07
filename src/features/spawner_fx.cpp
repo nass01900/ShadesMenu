@@ -285,7 +285,27 @@ static std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> g_allObjHashT
 static std::unordered_set<uint32_t> g_pickupModelHashes;
 static std::unordered_set<uint32_t> g_allPickupHashes;
 static std::vector<uint32_t>        g_weaponPickupHashes;
-static std::vector<uintptr_t>       g_spawnedPickups;
+struct TrackedPickup {
+    uintptr_t placement = 0;
+    uintptr_t vtable    = 0;
+};
+static std::vector<TrackedPickup>   g_spawnedPickups;
+
+static void trackSpawnedPickup(uintptr_t placement) {
+    if (placement < 0x10000ULL) return;
+    uintptr_t vt = 0;
+    E::safeRead<uintptr_t>(placement, vt);
+    g_spawnedPickups.push_back(TrackedPickup{ placement, vt });
+}
+
+static bool isTrackedPickupStillLive(const TrackedPickup& tp) {
+    if (tp.placement < 0x10000ULL || tp.vtable < 0x10000ULL) return false;
+    const auto& gm = E::mainModule();
+    if (!gm.base || tp.vtable < gm.base || tp.vtable >= gm.base + gm.size) return false;
+    uintptr_t curVt = 0;
+    if (!E::safeRead<uintptr_t>(tp.placement, curVt)) return false;
+    return curVt == tp.vtable;
+}
 
 static bool g_enumerated = false;
 static bool g_catalogRelabeled = false;
@@ -890,6 +910,7 @@ static bool stepIncrementalEnumeratePools(ShadesState& s, bool& outHasModels) {
     if (!g_incEnum.active) return false;
     switch (g_incEnum.stage) {
         case 0:
+            g_enumerated = false;
             buildStaticNameMaps();
             scanPickupDataManager();
             g_allVehs.clear(); g_allNpcs.clear(); g_allAnimals.clear(); g_allProps.clear(); g_allObjHashToKey.clear();
@@ -1007,19 +1028,6 @@ struct DeferredStreamRelease {
     int      ticksLeft = 180; // ~3.0s safety window before freeing stream ref
 };
 static std::vector<DeferredStreamRelease> g_deferredStreams;
-
-static void acquireGameLock() {
-    uintptr_t base = E::mainModule().base;
-    if (g_sites.lockFn && base) {
-        reinterpret_cast<void(*)(void*)>(g_sites.lockFn)(reinterpret_cast<void*>(base + kNativeLockObjRva));
-    }
-}
-static void releaseGameLock() {
-    uintptr_t base = E::mainModule().base;
-    if (g_sites.unlockFn && base) {
-        reinterpret_cast<void(*)(void*)>(g_sites.unlockFn)(reinterpret_cast<void*>(base + kNativeLockObjRva));
-    }
-}
 
 template <typename Fn>
 static bool withGameLockSafe(Fn&& fn) {
@@ -1165,11 +1173,6 @@ static bool beginSpawnJobEx(SpawnKind kind, const ModelRec& rec, const ShadesSta
 
 static bool beginSpawnJob(SpawnKind kind, const ModelRec& rec, const ShadesState& s) {
     return beginSpawnJobEx(kind, rec, s, false, Vec3{}, 0.0f, 0, nullptr);
-}
-
-static bool guidInList(const std::vector<ShviGuid>& list, const ShviGuid& g) {
-    for (const auto& x : list) if (x.lo == g.lo && x.hi == g.hi) return true;
-    return false;
 }
 
 static void configureBodyguard(Ped ped, Ped playerPed, int kitIdx, bool invinc);
@@ -1608,7 +1611,7 @@ int dropWeaponKitAtPlayer(int kitIdx, Vec3 pPos, float pHeading) {
     });
 
     if (placement != 0) {
-        g_spawnedPickups.push_back(placement);
+        trackSpawnedPickup(placement);
         char logBuf[160]{};
         std::snprintf(logBuf, sizeof(logBuf), "[ShadesMenu] LoadoutFallbackPickup: kit='%s' pickupHash=0x%08X", kit.label, pickupHash);
         shviLog(logBuf);
@@ -1671,7 +1674,7 @@ int dropWeaponByHashAtPlayer(uint32_t weaponHash, uint8_t classIdx, Vec3 pPos, f
         placement = createFn(pickupMgr, pickupHash, pos4, rot4, 0x1000000ULL, 0ULL, extBuf);
     });
     if (placement != 0) {
-        g_spawnedPickups.push_back(placement);
+        trackSpawnedPickup(placement);
         return 1;
     }
     return 0;
@@ -1799,7 +1802,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                     });
 
                     if (placement != 0) {
-                        g_spawnedPickups.push_back(placement);
+                        trackSpawnedPickup(placement);
                         ++placed;
                     }
                 }
@@ -1832,13 +1835,14 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (!g_spawnedPickups.empty()) {
                 uintptr_t base = E::mainModule().base;
                 uintptr_t pickupMgr = 0;
-                uintptr_t pl = g_spawnedPickups.back();
+                TrackedPickup tp = g_spawnedPickups.back();
                 g_spawnedPickups.pop_back();
-                if (base && g_sites.lockOk && E::isInMainText(base + kRemovePickupRva) &&
+                if (isTrackedPickupStillLive(tp) && base && g_sites.lockOk &&
+                    E::isInMainText(base + kRemovePickupRva) &&
                     E::safeRead<uintptr_t>(base + kPickupMgrRva, pickupMgr) && pickupMgr >= 0x10000ULL) {
                     using RemovePickupFn = void(__fastcall*)(uintptr_t, uintptr_t);
                     withGameLockSafe([&]() {
-                        reinterpret_cast<RemovePickupFn>(base + kRemovePickupRva)(pickupMgr, pl);
+                        reinterpret_cast<RemovePickupFn>(base + kRemovePickupRva)(pickupMgr, tp.placement);
                     });
                 }
                 pushToast("Removed last dropped weapon pickup");
@@ -1859,6 +1863,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             for (Entity e : g_spawnedEntities) deleteTrackedEntity(e);
             g_spawnedEntities.clear();
             g_spawnedBodyguards.clear();
+            g_job.bgRemaining = 0;
             int np = (int)g_spawnedPickups.size();
             if (np > 0) {
                 uintptr_t base = E::mainModule().base;
@@ -1867,9 +1872,10 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                     E::safeRead<uintptr_t>(base + kPickupMgrRva, pickupMgr) && pickupMgr >= 0x10000ULL) {
                     using RemovePickupFn = void(__fastcall*)(uintptr_t, uintptr_t);
                     auto remFn = reinterpret_cast<RemovePickupFn>(base + kRemovePickupRva);
-                    for (uintptr_t pl : g_spawnedPickups) {
+                    for (const TrackedPickup& tp : g_spawnedPickups) {
+                        if (!isTrackedPickupStillLive(tp)) continue;
                         withGameLockSafe([&]() {
-                            remFn(pickupMgr, pl);
+                            remFn(pickupMgr, tp.placement);
                         });
                     }
                 }
@@ -1884,7 +1890,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
 }
 
 bool isPoolsEnumerated() {
-    return g_enumerated && (!g_allVehs.empty() || !g_allNpcs.empty() || !g_allProps.empty());
+    return g_enumerated && (!g_allVehs.empty() || !g_allNpcs.empty() || !g_allAnimals.empty() || !g_allProps.empty());
 }
 
 bool getSelectedSpawnerModel(int kind, const ShadesState& s, uint32_t& outHash32, std::string& outLabel) {
@@ -2021,9 +2027,8 @@ bool enqueueSceneSpawn(int kind, uint32_t hash32, Vec3 pos, float headingDeg, in
         // Do NOT silently spawn a random unrelated prop (pool[0]) if this interior/region .ytyp isn't resident!
         return false;
     }
-    if (pool.empty()) return false;
-    g_sceneQueue.push_back(SceneSpawnRequest{ kind, pool[0], pos, headingDeg, tag, cb });
-    return true;
+    // Do NOT silently fall back to pool[0] — callers (like CharSwapCloneSelf) rely on false to try other pools!
+    return false;
 }
 
 bool enqueuePedSpawnByKey64(uint64_t key64, const std::string& label, Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb) {

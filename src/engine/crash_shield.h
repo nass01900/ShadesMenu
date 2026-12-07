@@ -11,7 +11,9 @@
 
 #include <cstdint>
 
+namespace shades {
 struct HudSnapshot;
+}
 
 namespace shades::engine::crash_shield {
 
@@ -28,6 +30,7 @@ enum class Slot : int {
     InventoryArmory,
     WardrobeMorphs,
     WorldMissions,
+    MetaTuning,
     VehCustomsV2,
     UiRender,
     Count

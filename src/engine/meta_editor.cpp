@@ -1,11 +1,14 @@
 #include "engine/meta_editor.h"
 #include "engine/rage_engine.h"
 #include "engine/sig_scan.h"
+#include "engine/world_pools.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <excpt.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace shades::engine::meta {
 
@@ -56,9 +59,9 @@ inline uintptr_t fnAddr(uintptr_t off) {
 
 static bool ensureInit() {
     if (g_meta.checked) return g_meta.ready;
-    g_meta.checked = true;
     const auto& gm = mainModule();
     if (gm.base == 0 || gm.size == 0) return false;
+    g_meta.checked = true;
     g_meta.base  = gm.base;
     g_meta.size  = gm.size;
     g_meta.ready = true;
@@ -159,6 +162,16 @@ bool writeVehLiveHandling(void* vehPtr, float gripMult, float topSpeedMod,
     VehLiveHandling cur{};
     if (!readVehLiveHandling(vehPtr, cur)) return false;
 
+    auto sanitize = [](float v, float lo, float hi, float def) {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+    };
+    gripMult       = sanitize(gripMult, 0.05f, 10.0f, 1.0f);
+    topSpeedMod    = sanitize(topSpeedMod, 0.05f, 10.0f, 1.0f);
+    transSpeedMult = sanitize(transSpeedMult, 0.05f, 10.0f, 1.0f);
+    gravity        = sanitize(gravity, -50.0f, 100.0f, 9.8f);
+    if (!std::isfinite(flatMaxVelOverride)) flatMaxVelOverride = 0.0f;
+    else if (flatMaxVelOverride > 1.0f) flatMaxVelOverride = std::clamp(flatMaxVelOverride, 5.0f, 300.0f);
+
     // Snapshot original stock bytes before the very first mutation
     if (cur.physComp && g_physStock.find(cur.physComp) == g_physStock.end()) {
         PhysStockSnap snap;
@@ -234,15 +247,39 @@ bool readActiveWeaponInfo(void* pedPtr, WepLiveInfo& out) {
 }
 
 void resetAllToStock() {
+    // Only restore vehicles that are STILL LIVE in the vehicle pool (never write to freed/recycled slots!)
+    std::unordered_set<uintptr_t> livePhys, liveTrans, liveHandling;
+    uintptr_t vehPtrs[512]{};
+    int nVeh = pools::getAllVehPtrs(vehPtrs, 512);
+    for (int i = 0; i < nVeh; ++i) {
+        VehLiveHandling cur{};
+        if (readVehLiveHandling(reinterpret_cast<void*>(vehPtrs[i]), cur)) {
+            if (cur.physComp)     livePhys.insert(cur.physComp);
+            if (cur.transComp)    liveTrans.insert(cur.transComp);
+            if (cur.handlingData) liveHandling.insert(cur.handlingData);
+        }
+    }
+    if (void* curV = rage::getCurrentVehicle()) {
+        VehLiveHandling cur{};
+        if (readVehLiveHandling(curV, cur)) {
+            if (cur.physComp)     livePhys.insert(cur.physComp);
+            if (cur.transComp)    liveTrans.insert(cur.transComp);
+            if (cur.handlingData) liveHandling.insert(cur.handlingData);
+        }
+    }
+
     uintptr_t fnGrav = fnAddr(rva::kSetVehGravity);
     for (const auto& kv : g_physStock) {
-        sehWriteVeh(kv.first, 0, 0, fnGrav, kv.second.gripMult, kv.second.topSpeedMod, 1.0f, 0.0f, false, 9.8f);
+        if (livePhys.count(kv.first))
+            sehWriteVeh(kv.first, 0, 0, fnGrav, kv.second.gripMult, kv.second.topSpeedMod, 1.0f, 0.0f, false, 9.8f);
     }
     for (const auto& kv : g_transStock) {
-        sehWriteVeh(0, kv.first, 0, 0, 1.0f, 1.0f, kv.second.transSpeedMult, 0.0f, false, 9.8f);
+        if (liveTrans.count(kv.first))
+            sehWriteVeh(0, kv.first, 0, 0, 1.0f, 1.0f, kv.second.transSpeedMult, 0.0f, false, 9.8f);
     }
     for (const auto& kv : g_handlingStock) {
-        sehWriteVeh(0, 0, kv.first, 0, 1.0f, 1.0f, 1.0f, kv.second.flatMaxVel, true, 9.8f);
+        if (liveHandling.count(kv.first))
+            sehWriteVeh(0, 0, kv.first, 0, 1.0f, 1.0f, 1.0f, kv.second.flatMaxVel, true, 9.8f);
     }
     g_physStock.clear();
     g_transStock.clear();

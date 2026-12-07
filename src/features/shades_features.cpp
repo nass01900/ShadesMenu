@@ -26,7 +26,6 @@
 #include "engine/script_ctx.h"
 #include "engine/world_pools.h"
 #include "engine/gamepad.h"
-#include "quarantine/spawner_natives.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -59,7 +58,14 @@ std::vector<KeybindEntry> g_keybinds;
 std::atomic<bool>         g_menuOpen{ false };
 const NodHostBridge*      g_bridge = nullptr;
 
+static std::atomic<bool> g_configSavePending{ false };
+
+void requestConfigSave() {
+    g_configSavePending.store(true, std::memory_order_release);
+}
+
 void resetStateDefaults() {
+    std::lock_guard<std::mutex> lk(g_mutex);
     g_state = ShadesState{};
 }
 
@@ -83,9 +89,17 @@ static std::string getIniPath() {
 }
 
 void saveConfigIni(bool showToast) {
+    ShadesState s;
+    std::vector<std::string> bms;
+    std::vector<KeybindEntry> kbs;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        s = g_state;
+        bms = g_bookmarks;
+        kbs = g_keybinds;
+    }
     std::ofstream f(getIniPath());
     if (!f) { if (showToast) pushToast("Failed to open ShadesMenu.ini"); return; }
-    const auto& s = g_state;
     f << "[ShadesMenu]\n"
       << "themeIdx=" << s.themeIdx << "\n"
       << "layoutIdx=" << s.layoutIdx << "\n"
@@ -121,15 +135,17 @@ void saveConfigIni(bool showToast) {
       << "bodyStaminaStatSave=" << s.bodyStaminaStatSave << "\n"
       << "relLevelSave=" << s.relLevelSave << "\n"
       << "relScoreSave=" << s.relScoreSave << "\n"
-      << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n"
-      << "slot0Valid=" << (s.savedSlots[0].valid ? 1 : 0) << "\n"
-      << "slot0X=" << s.savedSlots[0].x << "\n"
-      << "slot0Y=" << s.savedSlots[0].y << "\n"
-      << "slot0Z=" << s.savedSlots[0].z << "\n";
-    for (const auto& bm : g_bookmarks) {
+      << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n";
+    for (int i = 0; i < (int)s.savedSlots.size(); ++i) {
+        f << "slot" << i << "Valid=" << (s.savedSlots[i].valid ? 1 : 0) << "\n"
+          << "slot" << i << "X=" << s.savedSlots[i].x << "\n"
+          << "slot" << i << "Y=" << s.savedSlots[i].y << "\n"
+          << "slot" << i << "Z=" << s.savedSlots[i].z << "\n";
+    }
+    for (const auto& bm : bms) {
         if (!bm.empty()) f << "bookmark=" << bm << "\n";
     }
-    for (const auto& kb : g_keybinds) {
+    for (const auto& kb : kbs) {
         if (kb.vk != 0 && !kb.itemLabel.empty()) {
             f << "bind=" << kb.vk << "|" << kb.itemLabel << "\n";
         }
@@ -141,9 +157,13 @@ void loadConfigIni() {
     std::ifstream f(getIniPath());
     if (!f) return;
     std::string line;
-    auto& s = g_state;
-    g_bookmarks.clear();
-    g_keybinds.clear();
+    ShadesState s;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        s = g_state;
+    }
+    std::vector<std::string> bms;
+    std::vector<KeybindEntry> kbs;
     while (std::getline(f, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         auto eq = line.find('=');
@@ -188,22 +208,32 @@ void loadConfigIni() {
         else if (k == "relLevelSave") { s.relLevelSave = std::clamp(asInt(), 1, 4); s.bodyStatsLoadedFromIni = true; }
         else if (k == "relScoreSave") { s.relScoreSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
         else if (k == "bodyAutoLockSave") s.bodyAutoLockSave = asBool();
-        else if (k == "slot0Valid") s.savedSlots[0].valid = asBool();
-        else if (k == "slot0X") s.savedSlots[0].x = asFlt();
-        else if (k == "slot0Y") s.savedSlots[0].y = asFlt();
-        else if (k == "slot0Z") s.savedSlots[0].z = asFlt();
+        else if (k.size() >= 6 && k.rfind("slot", 0) == 0 && k[4] >= '0' && k[4] <= '4') {
+            int si = k[4] - '0';
+            std::string suf = k.substr(5);
+            if (suf == "Valid") s.savedSlots[si].valid = asBool();
+            else if (suf == "X") s.savedSlots[si].x = asFlt();
+            else if (suf == "Y") s.savedSlots[si].y = asFlt();
+            else if (suf == "Z") s.savedSlots[si].z = asFlt();
+        }
         else if (k == "bookmark" && !v.empty()) {
-            if (std::find(g_bookmarks.begin(), g_bookmarks.end(), v) == g_bookmarks.end()) {
-                g_bookmarks.push_back(v);
+            if (std::find(bms.begin(), bms.end(), v) == bms.end()) {
+                bms.push_back(v);
             }
         } else if (k == "bind") {
             auto bar = v.find('|');
             if (bar != std::string::npos) {
                 uint32_t vk = static_cast<uint32_t>(std::strtoul(v.substr(0, bar).c_str(), nullptr, 10));
                 std::string lbl = v.substr(bar + 1);
-                if (vk != 0 && !lbl.empty()) g_keybinds.push_back(KeybindEntry{ vk, std::move(lbl) });
+                if (vk != 0 && !lbl.empty()) kbs.push_back(KeybindEntry{ vk, std::move(lbl) });
             }
         }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_state = s;
+        g_bookmarks = std::move(bms);
+        g_keybinds = std::move(kbs);
     }
 }
 
@@ -2445,7 +2475,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             {
                 shades::engine::ScriptCtxGuard ctx;
                 N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(player, data::kLoadoutKits[7].hash); // Pistols
-                N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(player, data::kLoadoutKits[6].hash); // Shotguns
+                N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(player, data::kLoadoutKits[2].hash); // Cop Shotgun
                 N::WEAPON::SET_PED_AMMO_BY_TYPE(player, 0x63573CFAu, 500, 0x694CF143u);
                 N::WEAPON::SET_CURRENT_PED_WEAPON(player, kZombieHunterGun, true, 0, false, true, 0);
                 N::WEAPON::REFILL_AMMO_IN_CURRENT_PED_WEAPON(player);
@@ -2765,6 +2795,9 @@ void tickFeatures() {
                 g_arenaStreamFreezeTicks = 0;
                 arthur::handleAction(ActionId::ArthurDismissHorse, s, player, veh, pPos, pHeadDeg);
                 charswap_econ::handleAction(ActionId::CharSwapRestoreOriginal, s, player, veh, pPos, pHeadDeg);
+                // Refresh player handle after any character/horse restore!
+                Ped freshPlayer = N::PLAYER::PLAYER_PED_ID();
+                if (freshPlayer.valid()) player = freshPlayer;
                 world_missions::resetAll(s);
                 clearAllSpawnedZombies();
                 spawner::cancelPendingSpawns();
@@ -2781,6 +2814,23 @@ void tickFeatures() {
                 N::ENTITY::SET_ENTITY_VISIBLE(player, true);
                 N::PED::RESET_PED_MOVE_RATE_OVERRIDE(player);
                 shviClearAllControlLocks();
+                // Immediately reset local tick state s so the remainder of THIS tick does not re-apply disabled mods!
+                {
+                    ShadesState keep = s;
+                    s = ShadesState{};
+                    s.themeIdx = keep.themeIdx; s.layoutIdx = keep.layoutIdx; s.bannerStyleIdx = keep.bannerStyleIdx;
+                    s.cornerRadius = keep.cornerRadius; s.panelAlpha = keep.panelAlpha; s.uiScale = keep.uiScale;
+                    s.menuPosX = keep.menuPosX; s.menuPosY = keep.menuPosY;
+                    s.expShimmer = keep.expShimmer; s.expActiveHud = keep.expActiveHud; s.expSpring = keep.expSpring; s.expCompact = keep.expCompact;
+                    s.lockControlsOpen = keep.lockControlsOpen; s.controllerOpenCombo = keep.controllerOpenCombo; s.controllerMenuNav = keep.controllerMenuNav;
+                    s.showMiniHud = keep.showMiniHud; s.showTacticalRadar = keep.showTacticalRadar; s.showTopCompass = keep.showTopCompass;
+                    s.showAimInspector = keep.showAimInspector; s.sessionTelemetryLog = keep.sessionTelemetryLog;
+                    s.bodyMuscleSave = keep.bodyMuscleSave; s.bodyWeightSave = keep.bodyWeightSave; s.strengthStatSave = keep.strengthStatSave;
+                    s.bodyHealthStatSave = keep.bodyHealthStatSave; s.bodyStaminaStatSave = keep.bodyStaminaStatSave;
+                    s.relLevelSave = keep.relLevelSave; s.relScoreSave = keep.relScoreSave;
+                    s.bodyAutoLockSave = keep.bodyAutoLockSave; s.bodyStatsLoadedFromIni = keep.bodyStatsLoadedFromIni;
+                    s.savedSlots = keep.savedSlots;
+                }
                 g_syncPanicReset = true;
                 pushToast("PANIC RESET — All active mods safely disabled & restored!");
                 continue;
@@ -2800,11 +2850,17 @@ void tickFeatures() {
                     !scene_creator::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !arthur::handleAction(a, s, player, veh, pPos, pHeadDeg))
                 {
-                    // Lazily populate ped/veh pools ONLY when a legacy action actually runs!
+                    // Lazily populate ped/veh/obj pools ONLY when a legacy action actually runs!
                     if (poolsReady && !legacyPoolsLoaded) {
                         if (!needPedPool) pedN = shades::engine::pools::getAllPeds(g_pedBuf, kMaxPool);
                         if (!needVehPool) vehN = shades::engine::pools::getAllVehicles(g_vehBuf, kMaxPool);
                         legacyPoolsLoaded = true;
+                    }
+                    if (poolsReady && objN == 0 &&
+                        (a == ActionId::ShatterBreakableProps || a == ActionId::RepairBrokenProps ||
+                         a == ActionId::UnanchorStreetProps || a == ActionId::ResetLootContainers))
+                    {
+                        objN = worldGetAllObjects(g_objBuf, kMaxPool);
                     }
                     handleAction(a, s, player, veh, inVeh, pedN, vehN, objN);
                 }
@@ -3324,7 +3380,7 @@ void tickFeatures() {
                         }
                         for (int t = 0; t < 4; ++t) N::VEHICLE::SET_VEHICLE_TYRE_BURST(v, t, true, 1000.0f);
                         float eh = N::VEHICLE::GET_VEHICLE_ENGINE_HEALTH(v);
-                        N::VEHICLE::SET_VEHICLE_ENGINE_HEALTH(v, std::max(50.0f, eh - 500.0f));
+                        N::VEHICLE::SET_VEHICLE_ENGINE_HEALTH(v, std::max(0.05f, eh - 0.50f));
                         N::VEHICLE::START_VEHICLE_ALARM(v);
                         // Massive super-punch launch (force + velocity + spin + punchy cam shake!)
                         N::ENTITY::APPLY_FORCE_TO_ENTITY(v, 1, { launchDir.x * 45.0f, launchDir.y * 45.0f, 18.0f, 0.0f }, { 0.0f, 0.0f, 0.35f, 0.0f });
@@ -4006,9 +4062,8 @@ void tickFeatures() {
             else                   { rf = c; gf = 0; bf = x; }
             N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(veh, (int)(rf * 255.0f), (int)(gf * 255.0f), (int)(bf * 255.0f));
         }
-        // Phase 8: Drive in Air / Sky Flight (DualSense X=Up, Circle=Down, Left Stick=Move, Right Stick=Look, RT/Shift=Boost!)
+        // Phase 8: Drive in Air / Sky Flight (velocity buoyancy — avoids faulting SET_VEHICLE_GRAVITY native in GTA VI!)
         if (s.vehDriveInAir) {
-            N::VEHICLE::SET_VEHICLE_GRAVITY(veh, false);
             g_vehDriveAirActive = true;
             const bool padFly = featPad.connected && !g_menuOpen.load();
             const bool kbFly  = !g_menuOpen.load();
@@ -4062,7 +4117,6 @@ void tickFeatures() {
                 N::ENTITY::SET_ENTITY_VELOCITY(veh, { curV.x * 0.84f, curV.y * 0.84f, 0.0f, 0.0f });
             }
         } else if (g_vehDriveAirActive) {
-            N::VEHICLE::SET_VEHICLE_GRAVITY(veh, true);
             g_vehDriveAirActive = false;
         }
     } else {
@@ -4098,7 +4152,7 @@ void tickFeatures() {
                 Vec3 d = vSub(bhPos, ep);
                 float dist = vLen(d);
                 if (dist > 1.2f && dist < 48.0f) {
-                    N::PED::SET_PED_TO_RAGDOLL(p, 1500, 1500, 0);
+                    N::PED::SET_PED_TO_RAGDOLL(p, 1500, 1500, 0x4349E22Bu);
                     Vec3 dir = vScale(d, 1.0f / dist);
                     N::ENTITY::SET_ENTITY_VELOCITY(p, vAdd(vScale(dir, 24.0f), Vec3{ -dir.y * 8.0f, dir.x * 8.0f, 3.0f, 0 }));
                 }
@@ -4284,7 +4338,7 @@ void tickFeatures() {
                     for (int i = 0; i < pedN; ++i) {
                         Ped p(g_pedBuf[i]);
                         if (p != player && N::ENTITY::DOES_ENTITY_EXIST(p) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(p, true)) < 50.0f) {
-                            N::PED::SET_PED_TO_RAGDOLL(p, 2500, 2500, 0);
+                            N::PED::SET_PED_TO_RAGDOLL(p, 2500, 2500, 0x4349E22Bu);
                             N::ENTITY::SET_ENTITY_VELOCITY(p, { 0, 0, 28.0f, 0 });
                         }
                     }
@@ -5142,15 +5196,17 @@ void tickFeatures() {
             g_bodySaveDebounce -= ft;
             if (g_bodySaveDebounce <= 0.0f) {
                 g_bodySaveDebounce = -1.0f;
-                std::lock_guard<std::mutex> lk(g_mutex);
-                g_state.bodyMuscleSave = s.bodyMuscleSave;
-                g_state.bodyWeightSave = s.bodyWeightSave;
-                g_state.strengthStatSave = s.strengthStatSave;
-                g_state.bodyHealthStatSave = s.bodyHealthStatSave;
-                g_state.bodyStaminaStatSave = s.bodyStaminaStatSave;
-                g_state.relLevelSave = s.relLevelSave;
-                g_state.relScoreSave = s.relScoreSave;
-                g_state.bodyStatsLoadedFromIni = true;
+                {
+                    std::lock_guard<std::mutex> lk(g_mutex);
+                    g_state.bodyMuscleSave = s.bodyMuscleSave;
+                    g_state.bodyWeightSave = s.bodyWeightSave;
+                    g_state.strengthStatSave = s.strengthStatSave;
+                    g_state.bodyHealthStatSave = s.bodyHealthStatSave;
+                    g_state.bodyStaminaStatSave = s.bodyStaminaStatSave;
+                    g_state.relLevelSave = s.relLevelSave;
+                    g_state.relScoreSave = s.relScoreSave;
+                    g_state.bodyStatsLoadedFromIni = true;
+                }
                 saveConfigIni(false);
             }
         }
@@ -5171,7 +5227,7 @@ void tickFeatures() {
     shades::engine::crash_shield::runSlot(CS::InventoryArmory, [&]() {
         inventory_armory::tick(s, snap, player);
     });
-    shades::engine::crash_shield::runSlot(CS::WorldMissions, [&]() {
+    shades::engine::crash_shield::runSlot(CS::MetaTuning, [&]() {
         meta_tuning::tick(s, snap, player, veh, inVeh, pPos, ft);
     });
     shades::engine::crash_shield::runSlot(CS::WardrobeMorphs, [&]() {
@@ -5359,9 +5415,16 @@ void tickFeatures() {
             g_state.worldGravityIdx = 0;
         }
     }
+
+    if (g_configSavePending.exchange(false, std::memory_order_acq_rel)) {
+        saveConfigIni(false);
+    }
 }
 
 void shutdownRestore() {
+    if (g_configSavePending.exchange(false, std::memory_order_acq_rel)) {
+        saveConfigIni(false);
+    }
     // Always join background loader threads FIRST so FreeLibrary never unmaps live thread code!
     catalog::shutdown();
     sdata::shutdown();
@@ -5403,6 +5466,14 @@ void shutdownRestore() {
     if (g_activeMusicCueHash) { N::AUDIO::CANCEL_MUSIC_EVENT(g_activeMusicCueHash); g_activeMusicCueHash = 0; }
     N::WORLD::SET_TIME_SCALE(1.0f);
     N::WORLD::SET_GRAVITY_LEVEL(0);
+    Ped pl = N::PLAYER::PLAYER_PED_ID();
+    if (pl.valid() && N::ENTITY::DOES_ENTITY_EXIST(pl)) {
+        N::ENTITY::FREEZE_ENTITY_POSITION(pl, false);
+        N::ENTITY::SET_ENTITY_INVINCIBLE(pl, false);
+        N::ENTITY::SET_ENTITY_VISIBLE(pl, true);
+        N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(pl, true, true);
+        N::PED::RESET_PED_MOVE_RATE_OVERRIDE(pl);
+    }
 }
 
 } // namespace features
