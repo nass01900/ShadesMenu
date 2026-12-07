@@ -7,6 +7,7 @@
 #include "data/catalog_loader.h"
 #include "data/shades_data.h"
 #include "engine/gamepad.h"
+#include "engine/math_utils.h"
 #include "engine/rage_engine.h"
 #include "engine/world_pools.h"
 #include "natives.h"
@@ -117,33 +118,7 @@ const std::vector<const char*>& camBookmarkLabels() {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kDeg2Rad = kPi / 180.0f;
-
-inline Vec3 vAdd(Vec3 a, Vec3 b) { return Vec3{ a.x + b.x, a.y + b.y, a.z + b.z }; }
-inline Vec3 vSub(Vec3 a, Vec3 b) { return Vec3{ a.x - b.x, a.y - b.y, a.z - b.z }; }
-inline Vec3 vMul(Vec3 a, float s) { return Vec3{ a.x * s, a.y * s, a.z * s }; }
-inline float vLenSq(Vec3 a) { return a.x * a.x + a.y * a.y + a.z * a.z; }
-inline float vLen(Vec3 a) { return std::sqrt(vLenSq(a)); }
-
-inline Vec3 camForwardRad() {
-    Vec3 rot = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);
-    float rx = rot.x, rz = rot.z, cx = std::cos(rx);
-    return Vec3{ -std::sin(rz) * cx, std::cos(rz) * cx, std::sin(rx) };
-}
-
-inline bool worldToScreenNorm(const float vp[16], Vec3 p, float& outNx, float& outNy) {
-    float cx = vp[0] * p.x + vp[4] * p.y + vp[8]  * p.z + vp[12];
-    float cy = vp[1] * p.x + vp[5] * p.y + vp[9]  * p.z + vp[13];
-    float cw = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
-    if (cw < 0.05f) return false;
-    float nx = cx / cw;
-    float ny = cy / cw;
-    if (nx < -1.15f || nx > 1.15f || ny < -1.15f || ny > 1.15f) return false;
-    outNx = nx * 0.5f + 0.5f;
-    outNy = 0.5f - ny * 0.5f;
-    return true;
-}
+using namespace shades::math;
 
 // ---- Scene Entity Record ----
 struct SceneItem {
@@ -2178,7 +2153,7 @@ static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
     int kit = (kind == 1) ? s.sceneActorKitIdx : -1;
     int fac = (kind == 1 || kind == 2) ? s.sceneActorFactionIdx : 0;
     int rol = (kind == 1 || kind == 2) ? s.sceneActorRoleIdx : 0;
-    int uid = queueSceneItem(kind, h32, lbl, targetPos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, frz, s.scenePlaceInvincible, kit, -1, fac, rol, s.sceneActorSpeechIdx);
+    int uid = queueSceneItem(kind, h32, lbl, targetPos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, frz, false, kit, -1, fac, rol, s.sceneActorSpeechIdx);
     if (uid > 0) {
         if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
             if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {
@@ -2346,8 +2321,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     if (g_items.empty() && !s.sceneWorkspaceOpen && !s.sceneStudioCam && !g_prevStudioCam &&
         !g_voiceScan.active && !g_scenScan.active && !g_seqPlaying &&
         spawner::getSceneSpawnQueueCount() == 0 &&
-        std::fabs(s.sceneSlowMo - 1.0f) <= 0.02f && std::fabs(g_prevSlowMo - 1.0f) <= 0.02f &&
-        !s.sceneWeatherLock)
+        std::fabs(s.sceneSlowMo - 1.0f) <= 0.02f && std::fabs(g_prevSlowMo - 1.0f) <= 0.02f)
     {
         snap.sceneActive = false;
         snap.sceneActorCount = 0;
@@ -2656,14 +2630,6 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     } else if (std::fabs(g_prevSlowMo - 1.0f) > 0.02f) {
         N::WORLD::SET_TIME_SCALE(s.worldTimeScale);
         g_prevSlowMo = 1.0f;
-    }
-    static bool s_prevWeatherLock = false;
-    if (s.sceneWeatherLock) {
-        N::WEATHER::SET_WEATHER_LOCK(true);
-        s_prevWeatherLock = true;
-    } else if (s_prevWeatherLock) {
-        N::WEATHER::SET_WEATHER_LOCK(false);
-        s_prevWeatherLock = false;
     }
 
     // 5. Studio FreeCam (KB + Full XInput Controller + Quick-Place / Select / Freeze shortcuts!)
@@ -3459,48 +3425,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             return true;
         }
 
-        case ActionId::SceneNudgeXPlus:
-        case ActionId::SceneNudgeXMinus:
-        case ActionId::SceneNudgeYPlus:
-        case ActionId::SceneNudgeYMinus:
-        case ActionId::SceneNudgeZPlus:
-        case ActionId::SceneNudgeZMinus: {
-            SceneItem* sel = getSelectedItem(s);
-            if (!sel) { pushToast("Select a scene item first"); return true; }
-            pushUndoSnapshot(*sel);
-            float st = std::clamp(s.sceneEditPosStep, 0.005f, 5.0f);
-            Vec3 d{ 0, 0, 0 };
-            if (act == ActionId::SceneNudgeXPlus)  d.x =  st;
-            if (act == ActionId::SceneNudgeXMinus) d.x = -st;
-            if (act == ActionId::SceneNudgeYPlus)  d.y =  st;
-            if (act == ActionId::SceneNudgeYMinus) d.y = -st;
-            if (act == ActionId::SceneNudgeZPlus)  d.z =  st;
-            if (act == ActionId::SceneNudgeZMinus) d.z = -st;
-            if (sel->parentUid > 0) {
-                sel->attachOff = vAdd(sel->attachOff, d);
-                sel->attachOff.x = std::clamp(sel->attachOff.x, -20.0f, 20.0f);
-                sel->attachOff.y = std::clamp(sel->attachOff.y, -20.0f, 20.0f);
-                sel->attachOff.z = std::clamp(sel->attachOff.z, -10.0f, 25.0f);
-                applyEntityTransform(*sel, true, true);
-                s.sceneEditOffX = sel->attachOff.x;
-                s.sceneEditOffY = sel->attachOff.y;
-                s.sceneEditOffZ = sel->attachOff.z;
-            } else {
-                if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                    Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
-                    sel->stagedPos = vAdd(cur, d);
-                    applyEntityTransform(*sel, true, true);
-                } else {
-                    sel->stagedPos = vAdd(sel->stagedPos, d);
-                }
-                s.sceneEditOffX = std::clamp(sel->stagedPos.x - sel->anchorPos.x, -20.0f, 20.0f);
-                s.sceneEditOffY = std::clamp(sel->stagedPos.y - sel->anchorPos.y, -20.0f, 20.0f);
-                s.sceneEditOffZ = std::clamp(sel->stagedPos.z - sel->anchorPos.z, -10.0f, 25.0f);
-            }
-            g_lastEditOffX = s.sceneEditOffX; g_lastEditOffY = s.sceneEditOffY; g_lastEditOffZ = s.sceneEditOffZ;
-            return true;
-        }
-
         case ActionId::SceneSnapSelectedGround: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel) { pushToast("Select a scene item first"); return true; }
@@ -3913,30 +3837,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             return true;
         }
 
-        case ActionId::ScenePlacePtfxEmitter: {
-            int savedKind = s.scenePlaceKindIdx;
-            s.scenePlaceKindIdx = 4;
-            quickPlaceCurrentAsset(s, s.sceneStudioCam ? g_studioCamPos : pPos, pHeading);
-            s.scenePlaceKindIdx = savedKind;
-            return true;
-        }
-
-        case ActionId::SceneClearPtfxEmitters: {
-            int removed = 0;
-            for (int i = (int)g_items.size() - 1; i >= 0; --i) {
-                if (g_items[i].kind == 4) {
-                    g_items.erase(g_items.begin() + i);
-                    ++removed;
-                }
-            }
-            if (g_items.empty()) s.sceneSelectedIdx = 0;
-            else if (s.sceneSelectedIdx >= (int)g_items.size()) s.sceneSelectedIdx = (int)g_items.size() - 1;
-            g_lastSelectedUid = -1;
-            rebuildOutlinerLocked();
-            pushToast("Cleared " + std::to_string(removed) + " scene PTFX emitter(s)");
-            return true;
-        }
-
         case ActionId::SceneSaveCamBookmark: {
             int ci = std::clamp(s.sceneCamBookmarkIdx, 0, 5);
             Vec3 cp = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
@@ -3962,17 +3862,11 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, true);
                 g_prevStudioCam = true;
             }
-            if (s.sceneCamSmoothGlide) {
-                g_camGliding = true;
-                g_camGlideTarget = g_camSlots[ci].pos;
-                g_camGlideYaw = g_camSlots[ci].yawRad;
-                g_camGlidePitch = g_camSlots[ci].pitchRad;
-                g_camGlideTicks = 0;
-            } else {
-                g_camGliding = false;
-                g_studioCamPos = g_camSlots[ci].pos;
-                N::CAMERA::REQUEST_CAM_AIM(g_camSlots[ci].yawRad, g_camSlots[ci].pitchRad, 1.0f, false);
-            }
+            g_camGliding = true;
+            g_camGlideTarget = g_camSlots[ci].pos;
+            g_camGlideYaw = g_camSlots[ci].yawRad;
+            g_camGlidePitch = g_camSlots[ci].pitchRad;
+            g_camGlideTicks = 0;
             pushToast("Camera -> Slot " + std::to_string(ci + 1));
             return true;
         }
@@ -4004,11 +3898,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             return true;
         }
-
-        case ActionId::SceneRefreshDiskList:
-            refreshDiskSceneList();
-            pushToast("Refreshed ShadesScenes\\ directory");
-            return true;
 
         // ---- Scene Studio 2.0 / 2.3 Actions ----
         case ActionId::SceneUndo: {
@@ -4435,27 +4324,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             pushToast("Reset material, alpha & physics on " + sel->label);
             return true;
         }
-        case ActionId::SceneVehCyclePaint: {
-            SceneItem* sel = getSelectedItem(s);
-            if (!sel || sel->kind != 0 || !sel->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                pushToast("Select a live Vehicle in the Outliner first");
-                return true;
-            }
-            const auto& caps = scanAndCacheAssetCaps(*sel);
-            if ((caps.capMask & (1u << 6)) == 0u) {
-                pushToast(sel->label + " shader paint not exposed");
-                return true;
-            }
-            sel->vehPaintIdx = (sel->vehPaintIdx + 1) % 16;
-            s.sceneEditVehPaintIdx = sel->vehPaintIdx;
-            const auto& sw = kSceneVehPaints[sel->vehPaintIdx];
-            if (void* vPtr = E::rage::resolveEntityPtr(sel->ent)) {
-                E::rage::vehSetPrimaryRgb(vPtr, sw.r, sw.g, sw.b);
-                E::rage::vehSetSecondaryRgb(vPtr, sw.r, sw.g, sw.b);
-            }
-            pushToast(sel->label + " Paint -> " + sw.name);
-            return true;
-        }
         case ActionId::SceneVehApplyPriPaint:
         case ActionId::SceneVehApplySecPaint: {
             SceneItem* sel = getSelectedItem(s);
@@ -4740,7 +4608,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 if (const auto* info = shades::sdata::findObjectByHash(objHash)) zOff = -info->minZ;
                 pos.z = gz + zOff;
             }
-            int uid = queueSceneItem(3, objHash, objName, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, s.scenePlaceFrozen, s.scenePlaceInvincible);
+            int uid = queueSceneItem(3, objHash, objName, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, s.scenePlaceFrozen, false);
             if (uid > 0) {
                 if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
                     if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {

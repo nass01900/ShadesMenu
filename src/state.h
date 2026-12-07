@@ -44,36 +44,21 @@ enum class ActionId : uint32_t {
     ShatterEnemyArmour,
     RetrieveDroppedHat,
     DropAmbientProp,
-    ApplyRelationshipLevel,
-    ApplyRelationshipScore,
-    ApplyBodyMuscle,
-    ApplyBodyWeight,
-    ApplyStrengthStat,
     BodyPresetShredded,
     BodyPresetHeavy,
     BodyPresetAthletic,
     BodyPresetMaxBond,
     BodyForceApplySave,
     PlaySelectedEmote,
-    StopCurrentEmote,
     ApplyFacialExpression,
     ClearFacialExpression,
     StartSelectedScenario,
-    // Partner & Bodyguards
+    // Partner
     BringPartner,
     TeleportToPartner,
     HealPartner,
     ArmPartnerLoadout,
     IssuePartnerOrder,
-    RecruitNearestNpc,
-    RecruitAimedNpc,
-    EquipSquadLoadout,
-    SummonBodyguards,
-    SquadAttackAimed,
-    SquadHoldPos,
-    SquadStandDown,
-    WarpSquadIntoVeh,
-    DismissBodyguards,
     // Teleport
     TpWaypoint,
     TpForward,
@@ -86,24 +71,16 @@ enum class ActionId : uint32_t {
     SummonLastVehAhead,
     SavePosSlot,
     LoadPosSlot,
-    TpSafehouse,
-    TpLeonidaLoc,
-    TpVenue,
     TpKeypad,
     RevealMapFow,
     ResetMapFow,
-    SetGpsToLoc,
     ClearGpsWaypoint,
     SnapNearestCurb,
-    FocusPauseMap,
     ResetPauseMapFocus,
     // Weapons
     EquipSelectedLoadout,
-    RefillClip,
     RefillActiveAmmo,
     RefillAll33Ammo,
-    EquipOwnedAttachment,
-    DetachOwnedAttachment,
     DropHeldWeapon,
     EmptyNearbyEnemyAmmo,
     MassDisarmHostiles,
@@ -119,7 +96,6 @@ enum class ActionId : uint32_t {
     InstallNitroKit,
     InstallBulletproofWindows,
     ApplyBlackoutTint,
-    ApplySelectedVehMod,
     CycleOfficialLookPreset,
     RandomizeNearbyTrafficPresets,
     BoostForwardNow,
@@ -136,7 +112,6 @@ enum class ActionId : uint32_t {
     StopVehEngine,
     CycleVehSeat,
     MoveIntoSelectedSeat,
-    ApplyVehExtra,
     OpenAllDoors,
     CloseAllDoors,
     PopAllDoorsOff,
@@ -207,7 +182,6 @@ enum class ActionId : uint32_t {
     StopAllScreenFx,
     TakeHqPhoto,
     SlowMoKillCam,
-    ClearLoadingSpinner,
     UnlockMinimapRot,
     RefillPedPop,
     RefillTrafficPop,
@@ -218,15 +192,10 @@ enum class ActionId : uint32_t {
     ClockHourFwd,
     ClockHourBack,
     ApplyDatePreset,
-    ApplyWeatherInstant,
-    ApplyWeatherBlend10s,
-    CycleNextWeather,
-    RollRandomWeather,
     ClearWeatherOverride,
     DryRoadsNow,
     ForceLightningFlash,
     // Radio & Audio
-    TuneSelectedStation,
     SkipNextTrack,
     SeekTrackFwd30,
     SeekTrackBack30,
@@ -277,12 +246,6 @@ enum class ActionId : uint32_t {
     SceneResetPositions,
     SceneClearAll,
     SceneClearAreaNow,
-    SceneNudgeXPlus,
-    SceneNudgeXMinus,
-    SceneNudgeYPlus,
-    SceneNudgeYMinus,
-    SceneNudgeZPlus,
-    SceneNudgeZMinus,
     SceneSnapSelectedGround,
     SceneCloneSelected,
     SceneDeleteSelected,
@@ -300,14 +263,11 @@ enum class ActionId : uint32_t {
     SceneVehFlipUpright,
     SceneVehSeatActor,
     SceneFxFireSelected,
-    ScenePlacePtfxEmitter,
-    SceneClearPtfxEmitters,
     SceneSaveCamBookmark,
     SceneJumpCamBookmark,
     SceneLoadBuiltInScenario,
     SceneSaveToDisk,
     SceneLoadFromDisk,
-    SceneRefreshDiskList,
     // Phase 3: Real Vehicle / NPC / Animal / Prop / Bodyguard Spawner (NEW)
     SpawnerRescanPools,
     SpawnerSpawnVehicle,
@@ -325,41 +285,23 @@ enum class ActionId : uint32_t {
     CharSwapQuickLucia,
     CharSwapQuickJason,
     CharSwapRestoreOriginal,
-    CashAdd10k,
-    CashAdd100k,
-    CashAdd1m,
-    CashApplyExact,
     MaxAllPlayerSkills,
     UnlockAllWeaponsAndAmmo,
-    UnlockAllRadioStations,
     UnlockAllProgressionAwards,
     // Phase 5: Advanced Weapons, Vehicles, FreeCam, RT Graphics & 24 Engine Tweaks (NEW)
     VehMaxUpgradeAll,
-    VehApplyPlatePreset,
     FreeCamTpPlayerHere,
     ResetAllEngineTweaks,
-    // Phase 7: Schizophrenic Arthur Horse Reincarnate
-    ArthurWhistleHorse,
-    ArthurMountToggle,
-    ArthurSwitchBreed,
-    ArthurDismissHorse,
-    ArthurGreetNpc,
-    ArthurAntagonizeNpc,
-    ArthurEquipOutlawKit,
-    ArthurReloadAudio,
-    // Phase 8: Individual Weapons, Chopshop Customizer, Expanded CharSwap + Voice Scanner, Minigame TPs & LeonidaLoader FX
+    // Phase 8: Chopshop Customizer, Expanded CharSwap + Voice Scanner, Minigame TPs & LeonidaLoader FX
     TeleportMinigame,
     TeleportPs5Place,
     TeleportPs5Secret,
-    EquipIndividualWeapon,
-    EquipAllIndividualWeapons,
     SceneActorGiveWeapon,
     ChopshopScanVehicle,
     ChopshopInstallCompat,
     ChopshopRemoveCompat,
     ChopshopInstallAllCompat,
     ChopshopApplyPaintSwatch,
-    ChopshopApplyCustomRgb,
     ChopshopApplyLookPreset,
     ChopshopToggleExtra,
     CharSwapApplyLiveNpc,
@@ -370,7 +312,6 @@ enum class ActionId : uint32_t {
     CharSwapSpeakScannedVoice,
     TrafficKillNearbyEngines,
     TrafficBurstNearbyTyres,
-    TrafficTriggerNearbyAlarms,
     TrafficDiscoLightsBurst,
     ZombieSpawnWalker,
     ZombieSpawnBrute,
@@ -503,7 +444,6 @@ enum class ActionId : uint32_t {
     SceneAssetBreakFrag,
     SceneAssetFixFrag,
     SceneAssetResetVisuals,
-    SceneVehCyclePaint,
     SceneVehInstallPart,
     SceneVehRemovePart,
     SceneVehMaxAllParts,
@@ -691,14 +631,6 @@ struct HudSnapshot {
     char  sceneSpeechCurLabel[64]{};
     char  sceneSpeechStatus[48]{};
 
-    // Phase 7: Arthur Morgan & Rideable Horse live telemetry
-    bool  arthurActive = false;
-    bool  arthurDeadEye = false;
-    bool  arthurHorseMounted = false;
-    int   arthurHorseGait = 0;
-    int   arthurAudioCount = 0;
-    char  arthurHorseStatus[64] = "None (Whistle to summon)";
-
     // Crash Shield live telemetry
     int   crashShieldSaved = 0;
     char  crashShieldLast[96] = "Active (0 faults blocked)";
@@ -795,7 +727,6 @@ struct ShadesState {
     bool  everyoneIgnores = false;
     float healthRegenMult = 1.0f;
     int   maxHealthBoost = 0;
-    int   playerHeightCm = 0;
     float animMoveSpeed = 1.0f;
     float aiDamageTakenMult = 1.0f;
     float personalTimeScale = 1.0f;
@@ -829,15 +760,11 @@ struct ShadesState {
     bool  superSwim = false;
     bool  bowlingBallCrowd = false;
     bool  hostileKillAura = false;
-    bool  cashPinata = false;
     bool  superPunch = false;
     bool  explosiveMelee = false;
     bool  playerOutlineGlow = false;
 
-    // Bodyguards & Partner
-    int   squadFormationIdx = 0;
-    int   bodyguardWeaponKitIdx = 19; // SWAT Tactical
-    bool  bodyguardGodMode = true;
+    // Partner
     bool  partnerGodMode = false;
     bool  partnerInfAmmo = false;
     bool  partnerOverdrive = false;
@@ -877,7 +804,6 @@ struct ShadesState {
     bool  noDownedWrithing = false;
     bool  antiGrapple = false;
     bool  antiCarjack = false;
-    bool  qteTurboMash = false;
     bool  autoUnlockLockedVeh = false;
     bool  silentBreakIn = false;
     bool  handsFreeAutoWalk = false;
@@ -894,9 +820,6 @@ struct ShadesState {
     float tpForwardDist = 10.0f;
     int   savedSlotIdx = 0;
     std::array<SavedPos, 5> savedSlots{};
-    int   safehouseIdx = 0;
-    int   leonidaLocIdx = 16;
-    int   venueIdx = 0;
     int   keypadIdx = 0;
     bool  keypadProximityHud = false;
     bool  noclip = false;
@@ -909,17 +832,13 @@ struct ShadesState {
 
     // ---- Weapons ----
     int   loadoutKitIdx = 19; // SWAT Tactical
-    int   attachmentIdx = 4;  // Muzzle: Suppressor
     bool  noReload = false;
     bool  infAllAmmo = false;
-    float weaponDamageMult = 1.0f;
     float accuracyFloor = 1.0f;
     bool  oneTapHeadshots = false;
     bool  headshotLockOffset = false;
     bool  targetLockThruCover = false;
     bool  flashlightAlwaysOn = false;
-    bool  rapidFire = false;
-    float fireRateMult = 1.0f;
     bool  enemyBlanksAura = false;
     bool  trophySystem = false;
     bool  returnToSenderShield = false;
@@ -930,7 +849,6 @@ struct ShadesState {
     bool  gravityGun = false;
     bool  adsBulletTime = false;
     float bulletImpactVfxScale = 1.0f;
-    bool  apEngineBuster = false;
     bool  enemiesDropWeapons = false;
     bool  autoExtinguishFire = false;
     bool  aimAssistAds = false;
@@ -960,8 +878,6 @@ struct ShadesState {
     bool  boatNeverSinks = false;
     bool  vehInvisible = false;
     bool  vehGhost = false;
-    int   vehRecipeModIdx = 0;
-    int   vehTintRgbIdx = 0;
     float vehDirtOverride = -0.1f;
     float vehMudOverride = -0.1f;
     float vehWetOverride = -0.1f;
@@ -977,12 +893,10 @@ struct ShadesState {
     bool  chauffeurWander = false;
     float autopilotSpeed = 25.0f;
     float vehPowerMult = 1.0f;
-    float vehTopSpeedBonus = 0.0f;
     float vehBoostForwardSpeed = 55.0f;
     float vehSpeedLimiter = 0.0f;
     bool  ghostThroughTraffic = false;
     bool  flamingTires = false;
-    bool  driftMode = false;
     int   gearboxLockIdx = 0;
     bool  burnoutMode = false;
     bool  handbrakeLock = false;
@@ -1003,7 +917,6 @@ struct ShadesState {
     bool  hydraulicsBounce = false;
     float vehFrictionOverride = -1.0f;
     bool  driveOnWater = false;
-    bool  vehZeroGravity = false;
     bool  heliFlightAssist = false;
     bool  muteStallWarning = false;
     bool  vehHoodView = false;
@@ -1015,8 +928,6 @@ struct ShadesState {
     bool  muteSirens = false;
     bool  dancingDoors = false;
     int   targetSeatIdx = 0;
-    int   vehExtraId = 1;
-    bool  vehExtraDisable = false;
     float trainSpeedOverride = -5.0f;
     bool  trainStopsAtStations = true;
     bool  trainDestruction = false;
@@ -1031,7 +942,6 @@ struct ShadesState {
     bool  autoUnlockCopRadio = false;
     float vtolNozzleTilt = -0.1f;
     float forkliftHeight = -0.1f;
-    bool  boatForceAnchor = false;
     float towArmHeight = -0.1f;
     int   scriptedStuntIdx = 0;
 
@@ -1040,8 +950,6 @@ struct ShadesState {
     int   worldGravityIdx = 0;
     float aiMeleeDamageScale = 1.0f;
     bool  cityBlackout = false;
-    int   trafficLightsIdx = 0;
-    int   streetlightsIdx = 0;
     int   trafficChaosIdx = 0;
     bool  quicksandTraffic = false;
     bool  foliageClearerAura = false;
@@ -1073,11 +981,8 @@ struct ShadesState {
     int   syncedCrowdWaveIdx = 0;
 
     // Chaos Subfolder 4: Traffic, Drivers & Squad Tactics
-    bool  noPedCarDodging = false;
     bool  policeFreeSanctuary = false;
     bool  publicEnemyBullseye = false;
-    bool  bodyguardConvoy = false;
-    bool  bodyguardAggroDecoy = false;
 
     // Chaos Subfolder 5: Wildlife & Hunter Tracking
     bool  tameWildlife = false;
@@ -1087,13 +992,8 @@ struct ShadesState {
     // Camera, Visuals, ESP & Chams
     bool  nightVision = false;
     bool  focusScreenFx = false;
-    bool  smoothFilterFade = true;
-    int   timecycleFilterIdx = 0;
-    float filterStrength = 1.0f;
-    int   officialScreenFilterIdx = 0;
     int   fpsClarityPresetIdx = 0;
     bool  autoClearScreenGrade = false;
-    int   cameraShakeIdx = 0;
     bool  forceFirstPerson = false;
     int   followCamDistIdx = 0;
     bool  noCameraShake = false;
@@ -1134,7 +1034,6 @@ struct ShadesState {
     bool  syncSystemClock = false;
     int   clockSpeedIdx = 2;
     int   datePresetIdx = 1;
-    int   weatherPresetIdx = 1;
     bool  lockWeather = false;
     bool  zeusStormAura = false;
     float windSpeed = -1.0f;
@@ -1142,12 +1041,9 @@ struct ShadesState {
     float roadWetness = -0.1f;
     float puddleLevel = -0.1f;
     bool  calmOcean = false;
-    float seaLevelOffset = 0.0f;
-    int   oceanBeaufort = -1;
     float waveCalmDecay = 1.0f;
 
     // ---- Radio ----
-    int   radioStationIdx = 23;
     int   musicCueIdx = 0;
     int   ambientSpeechIdx = 0;
     bool  mobileRadio = false;
@@ -1163,7 +1059,6 @@ struct ShadesState {
     float expBubbleRadius = 18.0f;
     bool  expDominoTraffic = false;
     float expDominoImpulse = 38.0f;
-    bool  expOrbitBodyguardRing = false;
 
     // ---- Phase 2: PTFX 2.0, Ghost Rider 2.0, Spooner & Auto-Doors ----
     int   ptfxOneShotIdx = 0;
@@ -1199,12 +1094,10 @@ struct ShadesState {
     bool  sceneShowDirectorHud = true;
     bool  sceneFrozen = true;
     float sceneSlowMo = 1.0f;
-    bool  sceneWeatherLock = false;
     float sceneReticleDist = 14.0f;
     int   scenePlaceKindIdx = 0;       // 0=Vehicle, 1=NPC/Actor, 2=Animal, 3=Prop, 4=PTFX Emitter
     float scenePlaceHeading = 0.0f;
     bool  scenePlaceFrozen = true;
-    bool  scenePlaceInvincible = false;
     int   sceneSelectedIdx = 0;
     float sceneEditPosStep = 0.5f;
     float sceneEditOffX = 0.0f;        // Live relative slider offset X (-20..+20 m)
@@ -1226,7 +1119,6 @@ struct ShadesState {
     int   sceneActorSpeechVar = 0;     // 0..6 Delivery Style (Force/Standard/Shouted/etc.)
     int   sceneActorSpeechTake = 0;    // 0=Auto, 1..20 specific voice line variation/take
     int   sceneCamBookmarkIdx = 0;     // 0..5 (6 Camera Bookmarks)
-    bool  sceneCamSmoothGlide = true;
     int   sceneScenarioIdx = 0;        // 0..11 (12 Built-In 1-Click Scenarios)
     int   sceneDiskSlotIdx = 0;        // Save/Load slot index (dynamic list)
 
@@ -1243,67 +1135,39 @@ struct ShadesState {
     int   spawnerPropIdx = 0;
     int   spawnerBgCount = 2;
     int   spawnerBgKitIdx = 0;
+    int   spawnerDropKitIdx = 19;      // Separate from Bodyguard Weapon Kit!
     bool  spawnerBgInvincible = true;
 
     // ---- Phase 4: Character Swap, Economy & Minigames (NEW) ----
     int   charSwapIdx = 0;
-    int   targetCashAmount = 1000000;
-    bool  keepMinCash = false;
     bool  richNpcDrops = false;
     int   npcDropCashAmount = 25000;
-    bool  instantHotwireSkip = false;
     bool  instantHoldPrompts = false;
 
-    // ---- Phase 5: Advanced Weapons, Vehicle Fly/Plates, FreeCam, RT & 24 Engine Tweaks (NEW) ----
+    // ---- Phase 5: Advanced Weapons, Vehicle Fly, FreeCam, RT & 24 Engine Tweaks (NEW) ----
     bool  wpnOneHitKill = false;
     bool  wpnNonLethal = false;
-    bool  wpnNoRecoilSway = false;
     bool  wpnTriggerbot = false;
     bool  wpnHitmarkers = true;
-    int   aimBoneIdx = 0;
     bool  vehFlyMode = false;
     float vehFlySpeed = 32.0f;
-    bool  vehSuperDownforce = false;
-    float vehDownforceMult = 1.5f;
-    int   vehPlatePresetIdx = 0;
     bool  freeCamEnabled = false;
     float freeCamSpeed = 24.0f;
     bool  gfxHideHud = false;
     bool  gfxThermalVision = false;
-    bool  gfxDisableRtGi = false;
     bool  gfxDisableRtRefl = false;
     std::array<bool, 25> engineTweaks{};
 
-    // ---- Phase 7: Schizophrenic Arthur Horse Reincarnate ----
-    bool  arthurMode = false;
-    bool  arthurSchizoVoices = true;
-    float arthurSchizoInterval = 8.5f;
-    bool  arthurHorseCollisions = true;
-    bool  arthurUnanchorObjects = true;
-    float arthurHorseAuraRadius = 4.8f;
-    float arthurHorseImpactForce = 1.6f;
-    float arthurAudioVol = 1.0f;
-    int   arthurHorseVariantIdx = 0;
-    float arthurHorseSpeedMult = 1.8f;
-    float arthurSaddleZ = 0.56f;
-    float arthurSaddleY = -0.05f;
-
-    // ---- Phase 8: Individual Weapons, Chopshop Customizer, Expanded CharSwap + Voice Scanner, Minigames & LeonidaLoader FX ----
+    // ---- Phase 8: Chopshop Customizer, Expanded CharSwap + Voice Scanner, Minigames & LeonidaLoader FX ----
     int   minigameLocIdx = 0;
     int   ps5PlaceIdx = 0;
     int   ps5SecretIdx = 0;
-    int   indivWeaponIdx = 33;          // Default: [Rifle] Duke 556
     int   sceneActorWeaponIdx = 33;     // Specific weapon for Scene Creator NPCs
     int   chopshopCompatIdx = 0;
     int   chopshopPresetIdx = 0;
     int   chopshopPaintSwatchIdx = 1;   // Vice Sunset Pink
-    int   chopshopRgbR = 255;
-    int   chopshopRgbG = 42;
-    int   chopshopRgbB = 133;
     int   chopshopExtraSlot = 1;
-    bool  vehRainbowPaint = false;
     float vehRainbowSpeed = 1.2f;
-    bool  vehDriveInAir = false;
     int   charSwapLiveNpcIdx = 0;
     int   charSwapLiveAnimalIdx = 0;
     bool  charSwapAutoScanVoices = true;
@@ -1364,12 +1228,9 @@ struct ShadesState {
     int   v2MissionIdx = 0;
     float v2WaterOffset = 0.0f;    // -100..+120 m
     int   v2SeaState = -1;         // -1=default, 0..12
-    float v2DirectPedDensity = 1.0f;
-    float v2DirectVehDensity = 1.0f;
     bool  v2GhostTown = false;
     float v2CamFovDeg = 0.0f;      // 0=Game Default, 25..115 deg
     float v2LodScale = 1.0f;       // 0.5..4.0x
-    bool  v2FreezeWorld = false;
     int   v2LocCatIdx = 0;
     int   v2LocIdx = 0;
     int   v2MacroIdx = 0;
@@ -1383,8 +1244,6 @@ struct ShadesState {
     int   v2NeonR = 0, v2NeonG = 240, v2NeonB = 255;
     bool  v2VehRainbowNeon = false;
     int   v2VehLiveryIdx = 0;
-    float v2VehGripMult = 1.0f;
-    bool  v2VehInfFuelDirect = false;
     bool  v2AutoDisableTracker = false;
     bool  v2AutoUnlockExclusive = false;
     int   v2VehModCatIdx = 0;
@@ -1435,7 +1294,6 @@ struct ShadesState {
     bool  sceneSeqLoop         = true;
     int   sceneJsonSlotIdx     = 0;
     // Live UI -> Script interactive viewport drag/click bridge (protected by g_mutex)
-    int   sceneDragAxis        = -1;      // -1=none, 0=X, 1=Y, 2=Z
     float sceneDragDeltaX      = 0.0f;    // Accumulated world-space delta from mouse gizmo drag
     float sceneDragDeltaY      = 0.0f;
     float sceneDragDeltaZ      = 0.0f;

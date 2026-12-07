@@ -67,7 +67,6 @@ namespace {
 static float g_hue = 0.0f;
 static float g_rainbowAccum = 0.0f;
 static int   g_maintTick = 0;
-static float g_prevGripMult = 1.0f;
 static bool  g_prevNeonL = false, g_prevNeonR = false, g_prevNeonF = false, g_prevNeonB = false;
 
 static void hsvToRgb(float h, uint8_t& r, uint8_t& g, uint8_t& b) {
@@ -127,17 +126,11 @@ void tick(ShadesState& s, Vehicle veh, bool inVeh, float ft) {
         R::vehSetNeonRgb(curVeh, (uint8_t)s.v2NeonR, (uint8_t)s.v2NeonG, (uint8_t)s.v2NeonB);
     }
 
-    // Direct Tire Grip Multiplier
-    if (std::fabs(s.v2VehGripMult - g_prevGripMult) > 0.02f || std::fabs(s.v2VehGripMult - 1.0f) > 0.02f) {
-        R::vehSetGripMult(ShviGuid{ veh.lo, veh.hi }, std::clamp(s.v2VehGripMult, 0.2f, 5.0f));
-        g_prevGripMult = s.v2VehGripMult;
-    }
-
     // Periodic maintenance (every ~30 ticks): Direct Infinite Fuel, Auto-Disable Tracker, Auto-Unlock Exclusive
     if (++g_maintTick >= 30) {
         g_maintTick = 0;
-        if (s.v2VehInfFuelDirect || s.vehInfFuel) R::vehRefillAllFuel(curVeh);
-        if (s.v2AutoDisableTracker)               R::vehDisableTracker(curVeh);
+        if (s.vehInfFuel)            R::vehRefillAllFuel(curVeh);
+        if (s.v2AutoDisableTracker)  R::vehDisableTracker(curVeh);
         if (s.v2AutoUnlockExclusive) {
             R::vehClearExclusiveDrivers(curVeh);
             R::vehSetDoorsLockedDirect(curVeh, 1u);
@@ -233,7 +226,7 @@ bool handleAction(ActionId act, ShadesState& s, Vehicle veh, bool inVeh) {
 }
 
 void shutdown() {
-    g_prevGripMult = 1.0f;
+    g_prevNeonL = g_prevNeonR = g_prevNeonF = g_prevNeonB = false;
 }
 
 } // namespace shades::features::vehicle_customs_v2

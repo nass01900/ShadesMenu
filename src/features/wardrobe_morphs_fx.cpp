@@ -598,9 +598,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             if (!localPed) return true;
             float sc = std::clamp(s.v2PedScale, 0.5f, 2.0f);
             bool ok = R::setPedMetabolismScale(localPed, sc);
-            if (s.playerHeightCm >= 120 && s.playerHeightCm <= 250) {
-                R::setPedHeightCm(ShviGuid{ player.lo, player.hi }, static_cast<uint32_t>(s.playerHeightCm));
-            }
             char msg[64]{};
             std::snprintf(msg, sizeof(msg), ok ? "Applied Ped Scale: %.2fx" : "Scale applied (%.2fx)", sc);
             pushToast(msg);

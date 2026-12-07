@@ -1,4 +1,5 @@
 #include "features/combat_veh_tweaks_fx.h"
+#include "engine/math_utils.h"
 #include "engine/sig_scan.h"
 #include "engine/gamepad.h"
 #include "natives.h"
@@ -145,15 +146,14 @@ static void applyOneTweak(size_t idx, bool wantActive) {
 }
 
 // ============================================================================
-// 2. Ray-Tracing Engine Flag Controls (GfxFx::ProveRt verified sites)
+// 2. Ray-Tracing Engine Flag Controls (GfxFx::ProveRt verified site)
 // ============================================================================
 struct RtState {
     bool checked = false;
     uintptr_t rtReflFlagAddr = 0;
-    uintptr_t rtGiFlagAddr   = 0;
-    bool reflSaved = false, giSaved = false;
-    uint8_t reflOrig = 1, giOrig = 1;
-    bool reflOffApplied = false, giOffApplied = false;
+    bool reflSaved = false;
+    uint8_t reflOrig = 1;
+    bool reflOffApplied = false;
 };
 static RtState g_rt;
 
@@ -162,7 +162,7 @@ static void probeRtFlags() {
     uintptr_t base = E::mainModule().base;
     if (!base) return;
     g_rt.checked = true;
-    // Verified getter functions at 0x50CDE00 / 0x50CDE10: `8A 05 xx xx xx xx C3` (mov al, [rip+disp]; ret)
+    // Verified getter function at 0x50CDE00: `8A 05 xx xx xx xx C3` (mov al, [rip+disp]; ret)
     auto resolveGetterFlag = [&](uintptr_t rva) -> uintptr_t {
         uintptr_t fn = base + rva;
         uint8_t b[7]{};
@@ -175,10 +175,9 @@ static void probeRtFlags() {
         return 0;
     };
     g_rt.rtReflFlagAddr = resolveGetterFlag(0x50CDE00ULL);
-    g_rt.rtGiFlagAddr   = resolveGetterFlag(0x50CDE10ULL);
     char logBuf[128]{};
-    std::snprintf(logBuf, sizeof(logBuf), "[ShadesMenu] RT flags: rtRefl=0x%llX rtGi=0x%llX",
-        (unsigned long long)g_rt.rtReflFlagAddr, (unsigned long long)g_rt.rtGiFlagAddr);
+    std::snprintf(logBuf, sizeof(logBuf), "[ShadesMenu] RT flags: rtRefl=0x%llX",
+        (unsigned long long)g_rt.rtReflFlagAddr);
     shviLog(logBuf);
 }
 
@@ -210,13 +209,7 @@ static bool  g_prevThermal = false;
 static int   g_hitmarkerTicks = 0;
 static int   g_triggerCooldown = 0;
 static shades::engine::gamepad::PadTracker g_padTracker;
-
-static Vec3 camForward() {
-    // GET_GAMEPLAY_CAM_ROT(2) returns RADIANS in GTA VI (verified from NodMenu.asi)!
-    Vec3 rot = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);
-    float rx = rot.x, rz = rot.z, cx = std::cos(rx);
-    return Vec3{ -std::sin(rz) * cx, std::cos(rz) * cx, std::sin(rx) };
-}
+using shades::math::camForward;
 
 } // anonymous namespace
 
@@ -251,9 +244,6 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     if (s.gfxDisableRtRefl != g_rt.reflOffApplied) {
         syncRtToggle(s.gfxDisableRtRefl, g_rt.rtReflFlagAddr, g_rt.reflSaved, g_rt.reflOrig, g_rt.reflOffApplied);
     }
-    if (s.gfxDisableRtGi != g_rt.giOffApplied) {
-        syncRtToggle(s.gfxDisableRtGi, g_rt.rtGiFlagAddr, g_rt.giSaved, g_rt.giOrig, g_rt.giOffApplied);
-    }
 
     static bool s_prevHideHud = false;
     if (s.gfxHideHud) {
@@ -279,10 +269,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         g_prevThermal = s.gfxThermalVision;
     }
 
-    // ---- C. Advanced Weapons: One-Hit Kill, Non-Lethal, No Recoil/Sway, Triggerbot, Hitmarkers ----
-    if (s.wpnNoRecoilSway) {
-        N::CAMERA::STOP_GAMEPLAY_CAM_SHAKING(true);
-    }
+    // ---- C. Advanced Weapons: One-Hit Kill, Non-Lethal, Triggerbot, Hitmarkers ----
     static bool s_prevWpnDmgMod = false;
     if (s.wpnOneHitKill || s.wpnNonLethal) {
         Hash curWpn = 0;
@@ -369,15 +356,6 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         } else if (g_prevVehFly) {
             N::ENTITY::SET_ENTITY_HAS_GRAVITY(veh, true);
             g_prevVehFly = false;
-        }
-
-        if (s.vehSuperDownforce && !s.vehFlyMode) {
-            Vec3 v = N::ENTITY::GET_ENTITY_VELOCITY(veh);
-            float hSpd = std::sqrt(v.x * v.x + v.y * v.y);
-            if (hSpd > 8.0f) {
-                float down = -std::min(2.5f, hSpd * 0.045f * s.vehDownforceMult);
-                N::ENTITY::APPLY_FORCE_TO_ENTITY(veh, 1, Vec3{ 0.0f, 0.0f, down }, Vec3{ 0.0f, 0.0f, 0.0f });
-            }
         }
     } else if (g_prevVehFly) {
         g_prevVehFly = false;
@@ -492,7 +470,6 @@ void shutdown() {
         applyOneTweak(i, false);
     }
     syncRtToggle(false, g_rt.rtReflFlagAddr, g_rt.reflSaved, g_rt.reflOrig, g_rt.reflOffApplied);
-    syncRtToggle(false, g_rt.rtGiFlagAddr,   g_rt.giSaved,   g_rt.giOrig,   g_rt.giOffApplied);
     if (g_prevThermal) {
         if (shviIsNativeAvailable(0x7E08924259E08CE0ULL)) shvi::invoke<void>(0x7E08924259E08CE0ULL, false);
         else N::GRAPHICS::SET_NIGHTVISION(false);

@@ -376,7 +376,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
     }
 
     // Freeze Nearby World (Mannequin Photo Mode) — freezes nearby peds & vehicles cleanly and restores on OFF!
-    const bool wantFreeze = s.v2FreezeWorld || s.freezeNearbyWorld;
+    const bool wantFreeze = s.freezeNearbyWorld;
     if (wantFreeze) {
         if (!g_prevFreezeWorld) {
             g_prevFreezeWorld = true;
@@ -592,12 +592,9 @@ void resetAll(ShadesState& s) {
     s.v2SeaState = -1;
     s.pedDensity = 1.0f;
     s.trafficDensity = 1.0f;
-    s.v2DirectPedDensity = 1.0f;
-    s.v2DirectVehDensity = 1.0f;
     s.v2GhostTown = false;
     s.v2CamFovDeg = 0.0f;
     s.v2LodScale = 1.0f;
-    s.v2FreezeWorld = false;
 }
 
 void shutdown() {

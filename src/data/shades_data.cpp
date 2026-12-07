@@ -412,7 +412,7 @@ static void parseObjectsPack(const std::string& dir) {
     g_objectsReady.store(true, std::memory_order_release);
 }
 
-static void parseActorsPack(const std::string& dir) {
+[[maybe_unused]] static void parseActorsPack(const std::string& dir) {
     std::string raw;
     if (!readWholeFile(dir + "actors.spack", raw)) return;
 
@@ -465,11 +465,12 @@ static void loaderThreadFn() {
     if (!g_cancel.load(std::memory_order_acquire)) parseWorldPack(dir);
     if (!g_cancel.load(std::memory_order_acquire)) parseArmoryPack(dir);
     if (!g_cancel.load(std::memory_order_acquire)) parseObjectsPack(dir);
-    if (!g_cancel.load(std::memory_order_acquire)) parseActorsPack(dir);
+    // Note: actors.spack (8.3 MB ped kits / anim dicts) is skipped at boot until wired into a UI tab,
+    // saving ~8.3 MB RAM & startup parse time.
     if (g_cancel.load(std::memory_order_acquire)) return;
     DWORD elapsed = GetTickCount() - t0;
 
-    if (!isWorldReady() && !isArmoryReady() && !isObjectsReady() && !isActorsReady()) {
+    if (!isWorldReady() && !isArmoryReady() && !isObjectsReady()) {
         std::snprintf(g_status, sizeof(g_status), "ShadesData missing (0 .spack packs found)");
     } else {
         std::snprintf(g_status, sizeof(g_status),

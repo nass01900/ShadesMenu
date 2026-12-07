@@ -205,6 +205,7 @@ static void grantCashAmount(int slotIdx, uint32_t amount) {
     void* ped = R::getLocalPlayerPed();
     if (!ped) { pushToast("Player ped not ready"); return; }
     uint32_t slotHash = resolveCashSlotHash(slotIdx);
+    const char* slotName = cashSlotLabels()[std::clamp(slotIdx, 0, 2)];
     int64_t beforeBal = R::invGetCurrencyBalance(ped, slotHash);
     if (R::invAddCash(ped, amount, slotHash)) {
         g_pollCounter = 60; // force immediate balance readout refresh
@@ -213,8 +214,14 @@ static void grantCashAmount(int slotIdx, uint32_t amount) {
         std::snprintf(logBuf, sizeof(logBuf), "[ShadesMenu] DirectCash +%u slot=0x%08X before=%lld after=%lld",
             amount, slotHash, (long long)beforeBal, (long long)afterBal);
         shviLog(logBuf);
-        char buf[96]{};
-        std::snprintf(buf, sizeof(buf), "Added $%u to %s!", amount, cashSlotLabels()[std::clamp(slotIdx, 0, 2)]);
+        char buf[128]{};
+        if (afterBal > beforeBal) {
+            std::snprintf(buf, sizeof(buf), "Added $%lld to %s (Now $%lld)",
+                (long long)(afterBal - beforeBal), slotName, (long long)afterBal);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s balance unchanged ($%lld) — slot locked in this state/ped",
+                slotName, (long long)afterBal);
+        }
         pushToast(buf);
     } else {
         pushToast("Direct cash grant unavailable on current ped");

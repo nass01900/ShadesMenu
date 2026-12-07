@@ -2,7 +2,6 @@
 #include "ui/scene_studio_ui.h"
 #include "state.h"
 #include "features/spawner_fx.h"
-#include "features/arthur_morgan_fx.h"
 #include "features/scene_creator_fx.h"
 #include "engine/gamepad.h"
 #include "data/world_presets.h"
@@ -316,7 +315,6 @@ static int collectActiveConflicts(std::vector<std::string>& out) {
     const auto& s = g_state;
     if (s.noclip && (s.freeCamEnabled || s.sceneStudioCam)) out.push_back("Noclip + FreeCam/Studio Cam");
     if (s.freeCamEnabled && s.sceneStudioCam) out.push_back("FreeCam + Studio Cam");
-    if (features::arthur::isMorphedAsHorse() && s.superRun) out.push_back("Horse Morph + Super Run");
     if (s.ghostThroughTraffic && s.trafficPlowAura) out.push_back("Ghost Traffic + Traffic Plow");
     if (s.freezeNearbyWorld && (s.worldZeroGFloat || s.tornadoVortex || s.repelForceField)) out.push_back("Freeze World + Zero-G/Vortex");
     if (s.freezeClock && s.syncSystemClock) out.push_back("Freeze Clock + Sync System Clock");
@@ -565,22 +563,15 @@ void buildMenuTreeLocked() {
     auto& s = g_state;
 
     // Build preset label vectors from world_presets.h & nod_presets_extra.h
-    std::vector<const char*> safehouseLabels, venueLabels, keypadLabels, weatherLabels, radioLabels;
-    for (const auto& x : data::kSafehouses)       safehouseLabels.push_back(x.label);
-    for (const auto& x : data::kVenues)           venueLabels.push_back(x.label);
+    std::vector<const char*> keypadLabels;
     for (const auto& x : data::kKeypads)          keypadLabels.push_back(x.label);
-    for (const auto& x : data::kWeatherPresets)   weatherLabels.push_back(x.label);
-    for (const auto& x : data::kRadioPresets)     radioLabels.push_back(x.label);
 
-    std::vector<const char*> factionLabels, explosionLabels, vehRecipeLabels, loadoutLabels;
-    std::vector<const char*> timecycleLabels, screenFilterLabels, customVfxLabels, speechLabels;
+    std::vector<const char*> factionLabels, explosionLabels, loadoutLabels;
+    std::vector<const char*> customVfxLabels, speechLabels;
     std::vector<const char*> fpsPresetLabels, musicCueLabels, scenarioLabels, painLabels, emoteLabels, facialLabels;
     for (const auto& x : data::kFactions)               factionLabels.push_back(x.label);
     for (const auto& x : data::kExplosionTypes)         explosionLabels.push_back(x.label);
-    for (const auto& x : data::kVehicleRecipes)         vehRecipeLabels.push_back(x.label);
     for (const auto& x : data::kLoadoutKits)            loadoutLabels.push_back(x.label);
-    for (const auto& x : data::kTimecycleFilters)       timecycleLabels.push_back(x.label);
-    for (const auto& x : data::kOfficialScreenFilters)  screenFilterLabels.push_back(x.label);
     for (const auto& x : data::kCustomVfxBlasts)        customVfxLabels.push_back(x.label);
     for (const auto& x : data::kAmbientSpeechLines)     speechLabels.push_back(x.label);
     for (const auto& x : data::kFpsClarityPresets)      fpsPresetLabels.push_back(x.label);
@@ -666,7 +657,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Silent Footsteps", "PED::SET_PED_CONFIG_FLAG(0x3D, false) — stealth footsteps", &s.silentFootsteps));
         v.push_back(makeSldF("Health Regen Multiplier", "PLAYER::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", &s.healthRegenMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
         v.push_back(makeSldI("Max Health Boost (0 = def)", "PED::SET_PED_MAX_HEALTH up to 2000 HP", &s.maxHealthBoost, 0, 2000, 50, "%d HP"));
-        v.push_back(makeSldI("Player Height Scale (0 = def)", "PED::SET_PED_HEIGHT_CM (100-260 cm, 0 restores)", &s.playerHeightCm, 0, 260, 5, "%d cm"));
         v.push_back(makeSldF("Animation Move Speed", "PED::SET_PED_MOVE_RATE_OVERRIDE (0.50x - 1.15x)", &s.animMoveSpeed, 0.50f, 1.15f, 0.05f, "%.2fx"));
         v.push_back(makeSldF("AI Damage Taken Multiplier", "PED::_SET_TOTAL_PED_DAMAGE_FROM_AI", &s.aiDamageTakenMult, 0.0f, 3.0f, 0.1f, "%.1fx"));
         v.push_back(makeSldF("Personal Time Scale", "PLAYER::SET_PLAYER_TIME_SCALE_OVERRIDE", &s.personalTimeScale, 0.1f, 2.0f, 0.1f, "%.1fx"));
@@ -805,20 +795,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Rappel From Helicopter Now", "PED::TASK_RAPPEL_FROM_HELI", ActionId::RappelFromHeli, "Rappel"));
         v.push_back(makeAct("Revive Nearby Downed NPCs", "PED::RESURRECT_PED + REVIVE_INJURED_PED", ActionId::ReviveNearbyNpcs, "Revive"));
 
-        v.push_back(makeSec("BODYGUARD SQUAD"));
-        v.push_back(makeCyc("Squad Formation", "PED::SET_GROUP_FORMATION", &s.squadFormationIdx, {"Default","Circle Around","Line Abreast","Spread Out"}));
-        v.push_back(makeCyc("Bodyguard Weapon Kit", "21 Tactical Loadout Kits equipped to bodyguards", &s.bodyguardWeaponKitIdx, loadoutLabels));
-        v.push_back(makeTog("Bodyguard God Mode & No FF", "Makes recruited bodyguards invincible & disables friendly fire", &s.bodyguardGodMode));
-        v.push_back(makeAct("Recruit Nearest NPC", "Adds closest living NPC to your player group & arms them", ActionId::RecruitNearestNpc, "Add"));
-        v.push_back(makeAct("Recruit Aimed NPC", "Recruits free-aimed NPC to your squad & arms them", ActionId::RecruitAimedNpc, "Add"));
-        v.push_back(makeAct("Arm Squad (Selected Weapon Kit)", "Equips selected loadout kit on all active bodyguards", ActionId::EquipSquadLoadout, "Arm"));
-        v.push_back(makeAct("Summon Bodyguards to Ring", "Warps active bodyguards in a ring around you", ActionId::SummonBodyguards, "Summon"));
-        v.push_back(makeAct("Squad Attack Aimed Target", "PED::TASK_COMBAT_PED on aimed target", ActionId::SquadAttackAimed, "Attack"));
-        v.push_back(makeAct("Squad Hold Current Position", "PED::TASK_GUARD_CURRENT_POSITION", ActionId::SquadHoldPos, "Hold"));
-        v.push_back(makeAct("Squad Stand Down / Cease Fire", "Clears squad combat tasks", ActionId::SquadStandDown, "Stop"));
-        v.push_back(makeAct("Warp Squad Into Vehicle", "Seats bodyguards into free seats of your vehicle", ActionId::WarpSquadIntoVeh, "Seat"));
-        v.push_back(makeAct("Dismiss All Bodyguards", "PED::REMOVE_PED_FROM_GROUP for all bodyguards", ActionId::DismissBodyguards, "Dismiss"));
-
         v.push_back(makeSec("WANTED, LAW & FACTIONS"));
         v.push_back(makeTog("Never Wanted", "PLAYER::CLEAR_PLAYER_WANTED_LEVEL every tick", &s.neverWanted));
         v.push_back(makeTog("Anti-Arrest (Never Busted)", "PLAYER::RESET_PLAYER_ARREST_STATE when arrested", &s.antiArrest));
@@ -854,8 +830,10 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Issue Partner Order", "Sends chosen task to secondary partner", ActionId::IssuePartnerOrder, "Send"));
 
         v.push_back(makeSec("ACTIONS, SCENARIOS, ARMOUR & QOL"));
-        v.push_back(makeCyc("Ambient Scenario (28 Poses)", "Sit, lean, smoke, phone, cheer & idle world scenarios", &s.scenarioIdx, scenarioLabels));
-        v.push_back(makeAct("Start Selected Scenario", "PED::TASK_START_SCENARIO_IN_PLACE", ActionId::StartSelectedScenario, "Start"));
+        v.push_back(markNew(makeDynCyc("All World Scenarios (1,536 — Searchable!)", "All 1,536 named GTA VI ambient ped scenarios — press Enter/A to search", &s.metaScenarioIdx, &features::meta_tuning::g_scenarioLabels)));
+        v.push_back(markNew(makeAct("Play Selected World Scenario (1,536)", "Starts selected GTA VI scenario in place on player", ActionId::MetaPlayWorldScenario, "Play")));
+        v.push_back(makeCyc("Quick Scenario Preset (28 Poses)", "Curated sit, lean, smoke, phone, cheer & idle poses", &s.scenarioIdx, scenarioLabels));
+        v.push_back(makeAct("Start Quick Scenario", "PED::TASK_START_SCENARIO_IN_PLACE", ActionId::StartSelectedScenario, "Start"));
         v.push_back(makeTog("Drunk Walk / Sway", "PED::SET_PED_DRUNKNESS", &s.drunkWalk));
         v.push_back(makeTog("Injured Limp Walk", "PED::FAKE_SET_PED_LOCO_INJURED", &s.injuredLimp));
         v.push_back(makeTog("Combat Action Stance", "PED::SET_PED_USING_ACTION_MODE", &s.combatActionStance));
@@ -913,32 +891,6 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeDynCyc("Verified Player Voicelines", "Only the lines that actually play on your current character", &s.charSwapVoiceIdx, &features::charswap_econ::g_playerVoiceLabels)));
         v.push_back(markNew(makeAct("Speak Selected Voiceline", "Plays the selected verified voiceline on your character", ActionId::CharSwapSpeakScannedVoice, "Speak")));
 
-        v.push_back(markNew(makeSec("SCHIZOPHRENIC ARTHUR HORSE REINCARNATE")));
-        v.push_back(markNew(makeAct("Reincarnate as Horse / Restore Human", "1-click morph into your selected GTA VI horse with native controls + recurring Arthur voices! (Hotkey: Y / F)", ActionId::ArthurMountToggle, "Morph")));
-        v.push_back(markNew(makeInf("Horse Reincarnate Status", "Live breed, speed amplifier & push aura state", [](const HudSnapshot& h) {
-            return std::string(h.arthurHorseStatus);
-        })));
-        v.push_back(markNew(makeDynCyc("Horse Breed / Model (Live Pool)", "Real live GTA VI Horse / Mule / Donkey models discovered from the game's Animal & Ped pools", &s.arthurHorseVariantIdx, &features::arthur::g_horseBreedLabels)));
-        v.push_back(markNew(makeAct("Switch Horse Breed Now", "Live-swaps your horse to the selected breed on the spot (even while morphed!)", ActionId::ArthurSwitchBreed, "Swap")));
-        v.push_back(markNew(makeSldF("Horse Speed Amplifier", "Real locomotion speed boost: MaxSpeed + MoveRate + forward physics thrust + ground adhesion (1.0x - 4.0x)", &s.arthurHorseSpeedMult, 1.0f, 4.0f, 0.2f, "%.1fx")));
-        v.push_back(markNew(makeTog("Horse Push Aura (NPCs, Cars & Props)", "Radial push aura around the horse's hitbox that casually shoves NPCs (ragdoll), cars (shove+dmg) & objects away!", &s.arthurHorseCollisions)));
-        v.push_back(markNew(makeTog("Unanchor & Shove Nearby Objects", "Dynamically unfreezes & unanchors nearby street props while Push Aura is active so they scatter away!", &s.arthurUnanchorObjects)));
-        v.push_back(markNew(makeSldF("Push Aura Radius", "Zone radius around the horse hitbox that shoves NPCs, cars & unanchored objects (2.0m - 10.0m)", &s.arthurHorseAuraRadius, 2.0f, 10.0f, 0.4f, "%.1fm")));
-        v.push_back(markNew(makeSldF("Push Aura Force", "Scales NPC launch velocity, car shove/damage & prop scatter power (0.5x - 3.0x)", &s.arthurHorseImpactForce, 0.5f, 3.0f, 0.1f, "%.1fx")));
-        v.push_back(markNew(makeTog("Schizophrenic Arthur Voices (Recurring)", "Arthur's disembodied voice keeps muttering, cursing, greeting & yelling randomly while you play!", &s.arthurSchizoVoices)));
-        v.push_back(markNew(makeSldF("Voice Chatter Interval", "Average seconds between recurring Arthur Morgan voicelines (3s - 25s)", &s.arthurSchizoInterval, 3.0f, 25.0f, 0.5f, "%.1fs")));
-        v.push_back(markNew(makeTog("Arthur Mode (Human Voices & Hotkeys)", "Enables Arthur reactive voices, J/K Greet/Antagonize, LT+X/B & H Whistle even while human", &s.arthurMode)));
-        v.push_back(markNew(makeAct("Whistle / Summon Horse Nearby", "Plays whistle & summons selected breed to walk over (Hotkey: H)", ActionId::ArthurWhistleHorse, "Whistle")));
-        v.push_back(markNew(makeAct("Dismiss Horse", "Restores human if morphed and dismisses your Horse cleanly", ActionId::ArthurDismissHorse, "Clear")));
-        v.push_back(markNew(makeAct("Greet Nearby NPC (Arthur)", "Plays Arthur greet clip & makes nearest NPC turn to face you (Hotkey: J / LT+X)", ActionId::ArthurGreetNpc, "Greet")));
-        v.push_back(markNew(makeAct("Antagonize Nearby NPC (Arthur)", "Plays Arthur antagonize clip & provokes or scares nearest NPC (Hotkey: K / LT+B)", ActionId::ArthurAntagonizeNpc, "Provoke")));
-        v.push_back(markNew(makeAct("Equip Outlaw Weapon Kit", "Equips rugged outlaw weapon kit + infinite ammo (Human)", ActionId::ArthurEquipOutlawKit, "Equip")));
-        v.push_back(markNew(makeSldF("Arthur Audio Volume", "Playback volume for all ShadesAudio .wav voice & horse clips", &s.arthurAudioVol, 0.0f, 1.0f, 0.05f, "%.0f%%")));
-        v.push_back(markNew(makeInf("Arthur Audio Clips", "Loaded PCM .wav clips in scripts\\ShadesAudio\\arthur\\ & horse\\", [](const HudSnapshot& h) {
-            return std::to_string(h.arthurAudioCount) + " .wav clip(s) loaded";
-        })));
-        v.push_back(markNew(makeAct("Reload & Test Arthur Voice", "Rescans scripts\\ShadesAudio\\ and triggers an immediate Arthur voice line", ActionId::ArthurReloadAudio, "Test")));
-
         v.push_back(markNew(makeSec("ECONOMY & REAL CASH (WALLET / BANK / POCKET)")));
         v.push_back(markNew(makeInf("Live Currency Balances", "Real-time direct engine currency balances (Wallet / Bank / Pocket)", [](const HudSnapshot& h) {
             return std::string(h.v2CashReadout);
@@ -978,15 +930,11 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Save Current Position to Slot", "Bookmarks current coordinates in selected slot", ActionId::SavePosSlot, "Save"));
         v.push_back(makeAct("Return to Saved Slot", "Warps back to saved coordinates in slot", ActionId::LoadPosSlot, "Load"));
 
-        v.push_back(markNew(makeSec("CURATED LOCATIONS (152), SAFEHOUSES & VENUES")));
+        v.push_back(markNew(makeSec("CURATED LOCATIONS (152)")));
         v.push_back(markNew(makeDynCyc("Location Category (11 Groups)", "Filter curated landmarks, safehouses, airports, islands & interiors", &s.v2LocCatIdx, &features::world_missions::g_locCatLabels)));
         v.push_back(markNew(makeDynCyc("Curated Location (152 — Searchable!)", "Press Enter / A to search all 152 verified GTA VI coordinates", &s.v2LocIdx, &features::world_missions::g_locLabels)));
         v.push_back(markNew(makeAct("Warp to Curated Location", "Streams collision and warps you or your vehicle cleanly", ActionId::V2WarpCatalogLoc, "Warp")));
         v.push_back(markNew(makeAct("Set GPS Waypoint to Location", "Places a live map GPS route to the selected location", ActionId::V2GpsCatalogLoc, "Route")));
-        v.push_back(makeCyc("Safehouse Quick-Warp (9)", "Leonida protagonist safehouses & residences", &s.safehouseIdx, safehouseLabels));
-        v.push_back(makeAct("Warp to Selected Safehouse", "Fast-travels to chosen safehouse", ActionId::TpSafehouse, "Warp"));
-        v.push_back(makeCyc("Shops, Bars & Venues (15)", "Clubs, lounges, gyms & Pay 'n' Sprays", &s.venueIdx, venueLabels));
-        v.push_back(makeAct("Warp to Selected Venue", "Fast-travels to chosen shop/venue", ActionId::TpVenue, "Warp"));
 
         v.push_back(markNew(makeSec("MLO INTERIORS (1,357) & WORLD LOCATIONS (879)")));
         v.push_back(markNew(makeDynCyc("MLO Interior (1,357 — Searchable!)", "All 1,357 positioned GTA VI interiors (unique & instanced) — press Enter/A to search", &s.metaInteriorIdx, &features::meta_tuning::g_interiorLabels)));
@@ -995,7 +943,6 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Warp to World Region / Street", "Ground-snapped warp to the selected Leonida region or street", ActionId::MetaTpWorldLocation, "Warp Loc")));
 
         v.push_back(markNew(makeSec("MINIGAMES, ARCADES & ACTIVITIES")));
-        v.push_back(markNew(makeAct("Teleport to Hidden 3D Zombie Arena", "Instant warp to the hidden sky Zombie TV Minigame stage (2112.6, -6602.6, 151.4)", ActionId::ZombieTeleportArena, "Warp")));
         v.push_back(markNew(makeCyc("Minigame / Activity (36)", "Hidden 3D Zombie Arena, Street Trash 3, Rusty Anchor, mini-golf, golf, gyms, ranges, raceways, clubs, casino, mod shops...", &s.minigameLocIdx, minigameLabels)));
         v.push_back(markNew(makeAct("Teleport to Minigame / Activity", "Ground-snapped warp to the selected minigame or activity", ActionId::TeleportMinigame, "Warp")));
         v.push_back(markNew(makeCyc("All Leonida Places (1,535 — Searchable!)", "Every categorized GTA VI place from LeonidaLoader (48 categories — press Enter/A to search)", &s.ps5PlaceIdx, ps5PlaceLabels)));
@@ -1076,13 +1023,11 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Equip Selected Loadout", "Gives all weapons in chosen tactical loadout kit", ActionId::EquipSelectedLoadout, "Give"));
         v.push_back(makeTog("No Reload (Bottomless Clip)", "Direct CWeaponInventory infinite clip + native sync", &s.noReload));
         v.push_back(makeTog("Infinite All Ammo & Throwables", "Direct CWeaponInventory infinite reserve ammo + native sync", &s.infAllAmmo));
-        v.push_back(makeSldF("Weapon Damage Multiplier", "WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER", &s.weaponDamageMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
         v.push_back(makeSldF("Pinpoint Accuracy Floor", "PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER", &s.accuracyFloor, 0.0f, 2.0f, 0.1f, "%.1fx"));
         v.push_back(makeTog("One-Tap Headshots (10x)", "10x headshot multiplier on nearby hostile peds", &s.oneTapHeadshots));
         v.push_back(makeTog("Auto-Headshot Lock-On Offset", "ENTITY::_SET_ENTITY_LOCKON_POINT_OFFSET upward", &s.headshotLockOffset));
         v.push_back(makeTog("Target Lock Through Cover", "ENTITY::SET_ENTITY_CAN_BE_TARGETED_WITHOUT_LOS", &s.targetLockThruCover));
         v.push_back(makeTog("Weapon Flashlight Always On", "WEAPON::SET_CUTSCENES_WEAPON_FLASHLIGHT_ON_THIS_FRAME", &s.flashlightAlwaysOn));
-        v.push_back(makeSldF("Fire Rate Amplifier", "Amplifies weapon fire rate & shoots bonus rounds along aim (1.0x = Off)", &s.fireRateMult, 1.0f, 5.0f, 0.5f, "%.1fx"));
         v.push_back(makeTog("Enemy Guns Fire Blanks Aura", "WEAPON::SET_PED_CHANCE_OF_FIRING_BLANKS(1.0f)", &s.enemyBlanksAura));
         v.push_back(makeTog("Active Trophy System (Anti-Rocket)", "WEAPON::REMOVE_ALL_PROJECTILES_OF_TYPE", &s.trophySystem));
         v.push_back(makeTog("Return-to-Sender Projectile Shield", "Detonates & deflects incoming rockets/grenades back at attackers", &s.returnToSenderShield));
@@ -1091,8 +1036,12 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Refill All 33 Ammo & Throwables", "WEAPON::SET_PED_AMMO_BY_TYPE across all 33 verified ammo hashes", ActionId::RefillAll33Ammo, "Max"));
         v.push_back(makeAct("Empty Nearby Enemies Ammo", "WEAPON::REMOVE_ALL_PED_AMMO on nearby NPCs", ActionId::EmptyNearbyEnemyAmmo, "Strip"));
         v.push_back(makeAct("Drop Held Weapon", "WEAPON::MAKE_PED_DROP_WEAPON", ActionId::DropHeldWeapon, "Drop"));
-        v.push_back(makeCyc("Explosion Type (28 Types)", "All 28 named Leonida explosion styles for triggers & gun", &s.explosionTypeIdx, explosionLabels));
+        v.push_back(makeCyc("Special Gun Explosion Style (28)", "Explosion style used by Custom Explosion Special Gun & Trigger Ahead", &s.explosionTypeIdx, explosionLabels));
         v.push_back(makeAct("Trigger Explosion Ahead", "Raycasts from camera and invokes WORLD::ADD_EXPLOSION", ActionId::TriggerExplosionAhead, "Fire"));
+        v.push_back(markNew(makeDynCyc("Explosion Tag Lab (68 GTA VI Tags)", "All 68 GTA VI explosion definitions with radius & force metadata", &s.metaExpTagIdx, &features::meta_tuning::g_explosionLabels)));
+        v.push_back(markNew(makeSldF("Explosion Damage Scale", "Blast scale multiplier (0.2x - 5.0x)", &s.metaExpRadiusScale, 0.2f, 5.0f, 0.2f, "%.1fx")));
+        v.push_back(markNew(makeSldF("Explosion Camera Shake", "Blast camera shake intensity (0.0 - 3.0)", &s.metaExpCamShake, 0.0f, 3.0f, 0.1f, "%.1f")));
+        v.push_back(markNew(makeAct("Fire Selected Explosion Tag Ahead", "Detonates chosen GTA VI explosion tag 22m ahead of camera", ActionId::MetaExplodeAheadTag, "Detonate")));
 
         v.push_back(makeSec("SPECIAL GUNS & TELEKINESIS"));
         v.push_back(makeCyc("Active Special Gun Mode (21)", "All 21 NodMenu impact guns triggered when shooting", &s.specialGunIdx, kSpecialGunNames));
@@ -1120,9 +1069,8 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Show Center Crosshair", "Draws clean tactical crosshair on screen center", &s.showCenterCrosshair));
 
         v.push_back(markNew(makeSec("ADVANCED COMBAT & BALLISTICS")));
-        v.push_back(markNew(makeTog("One-Hit Kill Mode", "Multiplies active weapon damage (100x) for instant takedowns", &s.wpnOneHitKill)));
+        v.push_back(markNew(makeTog("One-Hit Kill Mode", "Multiplies active weapon damage (10x) for instant takedowns", &s.wpnOneHitKill)));
         v.push_back(markNew(makeTog("Non-Lethal Takedown Mode", "Reduces weapon damage (0.05x) to knock down without killing", &s.wpnNonLethal)));
-        v.push_back(markNew(makeTog("No Recoil & No Camera Sway", "Continuously suppresses weapon recoil & camera shake while firing", &s.wpnNoRecoilSway)));
         v.push_back(markNew(makeTog("Triggerbot (Auto-Fire on Target)", "Automatically fires when your crosshair locks onto a live ped", &s.wpnTriggerbot)));
         v.push_back(markNew(makeTog("DX12 Hitmarker Flash", "Renders crisp tactical X hitmarker flash when landing shots", &s.wpnHitmarkers)));
         g_tabs.push_back(std::move(tab));
@@ -1157,11 +1105,9 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Install Nitro / Boost Kit", "VEHICLE::ADD_VEHICLE_RECIPE Nitro Kit A & B", ActionId::InstallNitroKit, "Install"));
         v.push_back(makeAct("Install Bulletproof Windows", "VEHICLE::ADD_VEHICLE_RECIPE Bulletproof Glazing", ActionId::InstallBulletproofWindows, "Install"));
         v.push_back(makeAct("Apply Blackout Window Tint", "VEHICLE::ADD_VEHICLE_RECIPE Window Tint: Blackout", ActionId::ApplyBlackoutTint, "Tint"));
-        v.push_back(makeCyc("Paint / Finish / Neon Mod (20)", "20 verified paint, carbon, neon, nitro & tint recipes", &s.vehRecipeModIdx, vehRecipeLabels));
-        v.push_back(makeAct("Apply Selected Vehicle Mod", "VEHICLE::ADD_VEHICLE_RECIPE on current vehicle", ActionId::ApplySelectedVehMod, "Apply"));
+        v.push_back(markNew(makeAct("Max Upgrade & Repair Vehicle", "Repairs body/engine, installs nitro, bulletproof glass, blackout tint & clean finish", ActionId::VehMaxUpgradeAll, "Max Out")));
         v.push_back(makeAct("Cycle Official Look Preset (199 Auto)", "Auto-matches vehicle model & cycles VEHICLE::SET_VEHICLE_PRESET", ActionId::CycleOfficialLookPreset, "Cycle"));
         v.push_back(makeAct("Randomize Nearby Traffic Presets", "Applies matching Rockstar Look Presets to nearby traffic", ActionId::RandomizeNearbyTrafficPresets, "Style"));
-        v.push_back(makeCyc("Body Material Tint RGB", "VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB", &s.vehTintRgbIdx, kRgbNames));
         v.push_back(makeSldF("Dirt Level (<0 def)", "SET_VEHICLE_DIRT_LEVEL", &s.vehDirtOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
         v.push_back(makeSldF("Mud Level (<0 def)", "SET_VEHICLE_MUD_LEVEL", &s.vehMudOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
         v.push_back(makeSldF("Wetness Gloss (<0 def)", "_SET_VEHICLE_WET_LEVEL", &s.vehWetOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
@@ -1179,7 +1125,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Chauffeur Cruise (Wander)", "PED::TASK_VEHICLE_DRIVE_WANDER", &s.chauffeurWander));
         v.push_back(makeSldF("Autopilot Speed", "Target AI driving speed in m/s", &s.autopilotSpeed, 10.0f, 90.0f, 5.0f, "%.0f m/s"));
         v.push_back(makeSldF("Engine Power Multiplier", "VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE", &s.vehPowerMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
-        v.push_back(makeSldF("Top Speed Bonus", "VEHICLE::MODIFY_VEHICLE_TOP_SPEED", &s.vehTopSpeedBonus, 0.0f, 200.0f, 10.0f, "+%.0f%%"));
         v.push_back(makeSldF("Boost Forward Speed", "Speed applied by Boost Forward Now", &s.vehBoostForwardSpeed, 20.0f, 160.0f, 5.0f, "%.0f m/s"));
         v.push_back(makeAct("Boost Forward Now", "SET_VEHICLE_FORWARD_SPEED surge", ActionId::BoostForwardNow, "Boost"));
         v.push_back(makeAct("Vehicle Super Dash (85 m/s)", "Instant 85 m/s forward burst", ActionId::VehSuperDash, "Dash"));
@@ -1191,9 +1136,10 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Vehicle Hop", "Vertical upward hop (+12 m/s)", ActionId::VehHop, "Hop"));
         v.push_back(makeAct("Instant Stop", "Zeroes vehicle velocity immediately", ActionId::VehInstantStop, "Stop"));
         v.push_back(makeSldF("Speed Limiter (0 = off)", "ENTITY::SET_ENTITY_MAX_SPEED", &s.vehSpeedLimiter, 0.0f, 120.0f, 5.0f, "%.0f m/s"));
+        v.push_back(markNew(makeTog("Vehicle Fly Mode (KB + Controller)", "Camera-directed 3D flight: WASD+Space/Ctrl (Shift boost) or L-Stick + Triggers (A boost)", &s.vehFlyMode)));
+        v.push_back(markNew(makeSldF("Vehicle Fly Speed", "Flight cruise speed in m/s (hold Shift / A for 2.2x boost)", &s.vehFlySpeed, 10.0f, 120.0f, 5.0f, "%.0f m/s")));
         v.push_back(makeTog("Ghost Through Traffic", "Disables collision against nearby vehicles each tick", &s.ghostThroughTraffic));
         v.push_back(makeTog("Flaming Tires (Fire Trail)", "WORLD::START_WORLD_FIRE behind moving vehicle", &s.flamingTires));
-        v.push_back(makeTog("Drift Mode (Reduced Grip)", "VEHICLE::_SET_VEHICLE_REDUCE_GRIP", &s.driftMode));
         v.push_back(makeCyc("Gearbox Lock / Drift Gear", "VEHICLE::_SET_VEHICLE_GEAR_RANGE", &s.gearboxLockIdx, {"Auto (Stock)","Lock 1st","Lock 2nd","Lock 3rd","Lock 4th","Lock 5th","Lock 6th"}));
         v.push_back(makeTog("Burnout Mode", "VEHICLE::SET_VEHICLE_BURNOUT", &s.burnoutMode));
         v.push_back(makeTog("Handbrake Lock", "VEHICLE::SET_VEHICLE_HANDBRAKE", &s.handbrakeLock));
@@ -1210,7 +1156,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Doors Never Break Off", "SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(false)", &s.doorsNeverBreak));
         v.push_back(makeTog("Anti-Climb Vehicle Hull", "ENTITY::SET_CAN_CLIMB_ON_ENTITY(false)", &s.antiClimbHull));
         v.push_back(makeTog("Drive on Water", "Keeps car buoyantly above GET_WATER_HEIGHT", &s.driveOnWater));
-        v.push_back(makeTog("Vehicle Zero Gravity", "VEHICLE::SET_VEHICLE_GRAVITY(false)", &s.vehZeroGravity));
         v.push_back(makeTog("Hydraulics Bounce", "Rhythmic upward chassis impulse", &s.hydraulicsBounce));
         v.push_back(makeSldF("Body Friction Override (<0 def)", "SET_VEHICLE_FRICTION_OVERRIDE", &s.vehFrictionOverride, -1.0f, 3.0f, 0.2f, "%.1f"));
         v.push_back(makeTog("Helicopter Flight Assist", "_SET_HELI_FLIGHT_ASSIST", &s.heliFlightAssist));
@@ -1276,13 +1221,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Train Leave Station Now", "TRAIN_LEAVE_STATION", ActionId::TrainLeaveStation, "Go"));
         v.push_back(makeAct("Blow Train Whistle", "_TRIGGER_TRAIN_WHISTLE", ActionId::BlowTrainWhistle, "Horn"));
 
-        v.push_back(markNew(makeSec("VEHICLE FLIGHT & TUNING")));
-        v.push_back(markNew(makeTog("Vehicle Fly Mode (KB + Controller)", "Camera-directed 3D flight: WASD+Space/Ctrl (Shift boost) or L-Stick + Triggers (A boost)", &s.vehFlyMode)));
-        v.push_back(markNew(makeSldF("Vehicle Fly Speed", "Flight cruise speed in m/s (hold Shift / A for 2.2x boost)", &s.vehFlySpeed, 10.0f, 120.0f, 5.0f, "%.0f m/s")));
-        v.push_back(markNew(makeTog("Super Downforce / Road Glue", "Applies downward aerodynamic force & traction grip at speed", &s.vehSuperDownforce)));
-        v.push_back(markNew(makeSldF("Downforce Multiplier", "Downward aerodynamic glue multiplier (0.5x - 4.0x)", &s.vehDownforceMult, 0.5f, 4.0f, 0.25f, "%.2fx")));
-        v.push_back(markNew(makeAct("Max Upgrade & Repair Vehicle", "Repairs body/engine, installs nitro, bulletproof glass, blackout tint & clean finish", ActionId::VehMaxUpgradeAll, "Max Out")));
-
         v.push_back(markNew(makeSec("VEHICLE CUSTOMIZER & TUNING STUDIO")));
         v.push_back(markNew(makeInf("Chopshop Status", "Current vehicle & compatible part count", [](const HudSnapshot& h) {
             return std::string(h.chopshopStatus[0] ? h.chopshopStatus : "Enter a vehicle to scan");
@@ -1320,7 +1258,6 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Apply Vehicle Livery", "Applies selected livery index directly to vehicle", ActionId::V2VehApplyLivery, "Apply")));
         v.push_back(markNew(makeSldI("Vehicle Extra Slot (1-12)", "Show/hide body extra slot 1-12", &s.chopshopExtraSlot, 1, 12, 1, "#%d")));
         v.push_back(markNew(makeAct("Toggle Selected Extra", "Shows / hides the selected vehicle extra", ActionId::ChopshopToggleExtra, "Toggle")));
-        v.push_back(markNew(makeSldF("Direct Tire Grip Multiplier", "Direct traction multiplier (0.2x ice drift -> 5.0x F1 glue)", &s.v2VehGripMult, 0.2f, 5.0f, 0.1f, "%.1fx")));
         v.push_back(markNew(makeAct("Refill Fuel Tanks (Direct)", "Tops up every fuel tank cell directly on CVehicle*", ActionId::V2VehRefillFuel, "Fill")));
         v.push_back(markNew(makeAct("Disable Vehicle GPS Tracker", "Clears active police/owner GPS tracker on current vehicle", ActionId::V2VehDisableTracker, "Disable")));
         v.push_back(markNew(makeTog("Auto-Disable Vehicle Trackers", "Automatically strips GPS trackers whenever entering a vehicle", &s.v2AutoDisableTracker)));
@@ -1385,18 +1322,6 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Restart Current Mission Stage", "Dispatches verified UI script event to retry current stage", ActionId::V2MissionRestartStage, "Stage")));
         v.push_back(markNew(makeAct("Restart Entire Mission", "Dispatches verified UI script event to restart mission from start", ActionId::V2MissionRestart, "Restart")));
         v.push_back(markNew(makeAct("Quit Active Mission", "Dispatches verified UI script event to exit back to Free Roam", ActionId::V2MissionQuit, "Quit")));
-
-        v.push_back(markNew(makeSec("FLOOD WORLD, STORMS, FOV & LOD")));
-        v.push_back(markNew(makeSldF("Water Sea Level Offset (Direct)", "Raises or drains global Leonida water height (-100m to +120m)", &s.v2WaterOffset, -100.0f, 120.0f, 1.0f, "%+.0f m")));
-        v.push_back(markNew(makeAct("Water Preset: Normal (0 m)", "Restores normal Leonida sea level (0 m)", ActionId::V2WaterPresetNormal, "0 m")));
-        v.push_back(markNew(makeAct("Water Preset: Ankle Deep (+3 m)", "Floods streets ankle-deep (+3 m)", ActionId::V2WaterPresetAnkle, "+3 m")));
-        v.push_back(markNew(makeAct("Water Preset: Flooded Vice City (+12 m)", "Submerges boulevards & beachfront (+12 m)", ActionId::V2WaterPresetFlood, "+12 m")));
-        v.push_back(markNew(makeAct("Water Preset: Atlantis (+45 m)", "Turns Vice City into a sunken city (+45 m)", ActionId::V2WaterPresetAtlantis, "+45 m")));
-        v.push_back(markNew(makeAct("Water Preset: Sky Ocean (+110 m)", "High-altitude skyscraper ocean (+110 m)", ActionId::V2WaterPresetSky, "+110 m")));
-        v.push_back(markNew(makeAct("Water Preset: Dry Ocean (-100 m)", "Drains the entire ocean floor (-100 m)", ActionId::V2WaterPresetDry, "-100 m")));
-        v.push_back(markNew(makeSldI("Ocean Storm Sea State (-1 def)", "Direct Beaufort sea wave state (0 calm -> 12 hurricane)", &s.v2SeaState, -1, 12, 1, "%d")));
-        v.push_back(markNew(makeSldF("Live Camera FOV (0 = Default)", "Direct live gameplay camera FOV override (25 - 115 deg, 0 restores)", &s.v2CamFovDeg, 0.0f, 115.0f, 1.0f, "%.0f deg")));
-        v.push_back(markNew(makeSldF("World LOD Scale Multiplier", "Per-frame world detail draw distance scale (0.5x - 4.0x)", &s.v2LodScale, 0.5f, 4.0f, 0.1f, "%.1fx")));
 
         v.push_back(markNew(makeSec("MACRO SCRIPT RUNNER (.MS SCRIPTS)")));
         v.push_back(markNew(makeInf("Macro Runner Status", "Live execution status for scripts\\ShadesScripts\\*.ms", [](const HudSnapshot& h) {
@@ -1466,8 +1391,7 @@ void buildMenuTreeLocked() {
             makeAct("Road-Rage Chase Squad", "PED::TASK_VEHICLE_CHASE on up to 8 nearby drivers", ActionId::RoadRageChaseSquad, "Chase"),
             makeAct("Launch Nearby Vehicles Skyward", "Flings surrounding vehicles +35 m/s upward", ActionId::LaunchNearbyVehsSky, "Launch"),
             makeTog("Police-Free Dispatch Sanctuary", "_ADD_DISPATCH_SPAWN_BLOCKING_AREA(85m)", &s.policeFreeSanctuary),
-            makeTog("Public Enemy #1 Bullseye", "ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(player, true)", &s.publicEnemyBullseye),
-            makeTog("Bodyguard Aggro Decoy", "Marks bodyguards as target priority", &s.bodyguardAggroDecoy)
+            makeTog("Public Enemy #1 Bullseye", "ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(player, true)", &s.publicEnemyBullseye)
         }));
         v.push_back(makeFld("Wildlife & Hunter Tracking", "Sic animals, rare animal finder, tame wildlife & avian flock", NOD_ICON_WORLD, {
             makeAct("Summon Nearest Rare Animal", "Finds closest Legendary/Mutated/Wild animal in pool & warps it ahead", ActionId::ExpSummonNearestRareAnimal, "Bring"),
@@ -1523,12 +1447,10 @@ void buildMenuTreeLocked() {
         v.push_back(makeSec("CAMERA, FILTERS & VISUALS"));
         v.push_back(makeTog("Native Night Vision", "GRAPHICS::SET_NIGHTVISION", &s.nightVision));
         v.push_back(makeTog("Focus / Eagle-Eye Screen FX", "GRAPHICS::ANIMPOSTFX_PLAY(0xC9B1AD37)", &s.focusScreenFx));
-        v.push_back(makeTog("Smooth Filter Cross-Fade", "Uses SET_TRANSITION_TIMECYCLE_MODIFIER instead of instant snap", &s.smoothFilterFade));
-        v.push_back(makeCyc("Picture Filter Look (95 Looks)", "All 95 verified Leonida timecycle modifier hashes", &s.timecycleFilterIdx, timecycleLabels));
-        v.push_back(makeSldF("Filter Strength", "GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH (0.0x - 2.0x)", &s.filterStrength, 0.0f, 2.0f, 0.1f, "%.1fx"));
-        v.push_back(makeCyc("Official Game Screen Filter (16)", "All 16 Rockstar photo/screen post-FX stacks via ANIMPOSTFX_PLAY", &s.officialScreenFilterIdx, screenFilterLabels));
         v.push_back(makeCyc("FPS / Visual Clarity Preset (4)", "Low Grass, Low Detail, Fullbright Clarity & Night Vision Boost", &s.fpsClarityPresetIdx, fpsPresetLabels));
         v.push_back(makeTog("Auto-Clear Game Screen Grade", "Continuously clears unwanted mission/drug screen grades", &s.autoClearScreenGrade));
+        v.push_back(markNew(makeSldF("Live Camera FOV (0 = Default)", "Direct live gameplay camera FOV override (25 - 115 deg, 0 restores)", &s.v2CamFovDeg, 0.0f, 115.0f, 1.0f, "%.0f deg")));
+        v.push_back(markNew(makeSldF("World LOD Scale Multiplier", "Per-frame world detail draw distance scale (0.5x - 4.0x)", &s.v2LodScale, 0.5f, 4.0f, 0.1f, "%.1fx")));
         v.push_back(makeTog("Force First-Person View", "CAMERA::SET_FIRST_PERSON_VIEW", &s.forceFirstPerson));
         v.push_back(makeCyc("Follow Cam Distance", "CAMERA::SET_FOLLOW_CAM_DISTANCE", &s.followCamDistIdx, {"Game Default","Near","Medium","Far"}));
         v.push_back(makeTog("No Camera Shake", "CAMERA::STOP_GAMEPLAY_CAM_SHAKING every tick", &s.noCameraShake));
@@ -1659,7 +1581,7 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Spawn BBox-Snapped Prop Ahead", "Streams object & snaps bottom of bounding box cleanly onto ground", ActionId::MetaSpawnShadesObject, "Spawn Prop")));
 
         v.push_back(markNew(makeSec("WEAPONS, PICKUPS & CLEANUP")));
-        v.push_back(markNew(makeCyc("Weapon Drop Kit (21 Kits)", "Select weapon kit to drop as real pickable ground pickups", &s.spawnerBgKitIdx, loadoutLabels)));
+        v.push_back(markNew(makeCyc("Weapon Drop Kit (21 Kits)", "Select weapon kit to drop as real pickable ground pickups", &s.spawnerDropKitIdx, loadoutLabels)));
         v.push_back(markNew(makeAct("Drop Selected Weapon Kit", "Spawns 3 real pickable ground weapon drops ahead of player via CPickupManager", ActionId::SpawnerDropWeaponKit, "Drop")));
         v.push_back(markNew(makeAct("Delete Last Spawned", "Removes the most recently spawned vehicle/NPC/animal/prop", ActionId::SpawnerDeleteLast, "Del Last")));
         v.push_back(markNew(makeAct("Delete All Spawned", "Removes every entity spawned during this session", ActionId::SpawnerDeleteAll, "Del All")));
@@ -1699,12 +1621,17 @@ void buildMenuTreeLocked() {
         v.push_back(makeCyc("Calendar Date / Season", "CLOCK::SET_CLOCK_DATE seasonal preset", &s.datePresetIdx, {"Spring (Apr 10)","Summer (Jul 15)","Autumn (Oct 20)","Winter (Dec 24)"}));
         v.push_back(makeAct("Apply Date Preset", "Applies selected seasonal calendar date", ActionId::ApplyDatePreset, "Apply"));
 
-        v.push_back(makeSec("WEATHER & OCEAN (25 PRESETS)"));
-        v.push_back(makeCyc("Weather Preset", "All 25 Leonida weather conditions", &s.weatherPresetIdx, weatherLabels));
-        v.push_back(makeAct("Apply Weather Instant", "WEATHER::SET_WEATHER_TYPE(hash, true)", ActionId::ApplyWeatherInstant, "Apply"));
-        v.push_back(makeAct("Smooth 10s Weather Blend", "WEATHER::SET_WEATHER_TYPE(hash, false, true, 10s)", ActionId::ApplyWeatherBlend10s, "Blend"));
-        v.push_back(makeAct("Cycle Next Weather", "Advances to next weather preset", ActionId::CycleNextWeather, "Next"));
-        v.push_back(makeAct("Roll Random Weather", "WEATHER::SET_RANDOM_WEATHER_TYPE", ActionId::RollRandomWeather, "Random"));
+        v.push_back(markNew(makeSec("WEATHER, ATMOSPHERE & TIMECYCLES (168 / 4,564)")));
+        v.push_back(markNew(makeInf("Active Studio Atmosphere", "Current extended weather & timecycle modifier", [](const HudSnapshot& h) {
+            return std::string(h.metaAtmoReadout);
+        })));
+        v.push_back(makeInf("Live Atmosphere", "Wind, rain, and city ambient telemetry", [](const HudSnapshot& h) {
+            char b[64]; std::snprintf(b, sizeof(b), "Wind %.1f | Rain %.0f%%", h.windSpeed, h.rainLevel * 100.f); return std::string(b);
+        }));
+        v.push_back(markNew(makeDynCyc("Weather Category (6 Groups)", "Filter 168 GTA VI weathers: base, americas, summer, autumn, spring, mission", &s.metaWeatherCatIdx, &features::meta_tuning::g_weatherCatLabels)));
+        v.push_back(markNew(makeDynCyc("Extended GTA VI Weather (168 — Searchable!)", "All 168 weathers from weather.xml — press Enter/A to search", &s.metaWeatherIdx, &features::meta_tuning::g_weatherLabels)));
+        v.push_back(markNew(makeSldF("Weather / TC Transition (sec)", "0.0 = instant snap, >0 = smooth blend", &s.metaTimecycleTransSec, 0.0f, 10.0f, 0.5f, "%.1fs")));
+        v.push_back(markNew(makeAct("Apply Extended Weather (168)", "Applies chosen GTA VI weather hash with blend", ActionId::MetaAtmoApplyWeather, "Apply W")));
         v.push_back(makeTog("Lock Weather Cycle", "WEATHER::SET_WEATHER_LOCK", &s.lockWeather));
         v.push_back(makeAct("Clear Weather Override", "CLEAR_OVERRIDE_WEATHER + CLEAR_PERSIST", ActionId::ClearWeatherOverride, "Reset"));
         v.push_back(makeTog("Zeus Storm Aura (Smite Hostiles)", "FORCE_LIGHTNING_FLASH_AT_COORDS + blast on nearby hostiles", &s.zeusStormAura));
@@ -1714,20 +1641,6 @@ void buildMenuTreeLocked() {
         v.push_back(makeSldF("Puddle Level (<0 def)", "WEATHER::SET_PUDDLES", &s.puddleLevel, -0.1f, 1.0f, 0.1f, "%.1f"));
         v.push_back(makeAct("Dry Roads & Puddles Now", "WEATHER::DRY_ROADS_AND_PUDDLES_NOW", ActionId::DryRoadsNow, "Dry"));
         v.push_back(makeAct("Force Lightning Flash", "WEATHER::FORCE_LIGHTNING_FLASH", ActionId::ForceLightningFlash, "Flash"));
-        v.push_back(makeTog("Calm Ocean Around Player", "WEATHER::SET_WATER_CALM_ZONE_ENTITY(player)", &s.calmOcean));
-        v.push_back(makeSldF("Wave Calm Decay Rate", "WEATHER::SET_OCEAN_WAVE_CALM_SCALER", &s.waveCalmDecay, 0.2f, 5.0f, 0.2f, "%.1fx"));
-        v.push_back(makeInf("Live Atmosphere", "Wind, rain, and city ambient telemetry", [](const HudSnapshot& h) {
-            char b[64]; std::snprintf(b, sizeof(b), "Wind %.1f | Rain %.0f%%", h.windSpeed, h.rainLevel * 100.f); return std::string(b);
-        }));
-
-        v.push_back(markNew(makeSec("LIVE ATMOSPHERE STUDIO (168 WEATHERS & 4,564 TC)")));
-        v.push_back(markNew(makeInf("Active Studio Atmosphere", "Current extended weather & timecycle modifier", [](const HudSnapshot& h) {
-            return std::string(h.metaAtmoReadout);
-        })));
-        v.push_back(markNew(makeDynCyc("Weather Category (6 Groups)", "Filter 168 GTA VI weathers: base, americas, summer, autumn, spring, mission", &s.metaWeatherCatIdx, &features::meta_tuning::g_weatherCatLabels)));
-        v.push_back(markNew(makeDynCyc("Extended GTA VI Weather (168 — Searchable!)", "All 168 weathers from weather.xml — press Enter/A to search", &s.metaWeatherIdx, &features::meta_tuning::g_weatherLabels)));
-        v.push_back(markNew(makeSldF("Weather / TC Transition (sec)", "0.0 = instant snap, >0 = smooth blend", &s.metaTimecycleTransSec, 0.0f, 10.0f, 0.5f, "%.1fs")));
-        v.push_back(markNew(makeAct("Apply Extended Weather (168)", "Applies chosen GTA VI weather hash with blend", ActionId::MetaAtmoApplyWeather, "Apply W")));
         v.push_back(markNew(makeDynCyc("Timecycle Modifier (4,564 — Searchable!)", "All 4,564 GTA VI timecycles across 49 XML files — press Enter/A to search", &s.metaTimecycleIdx, &features::meta_tuning::g_timecycleLabels)));
         v.push_back(markNew(makeSldF("Timecycle Intensity", "Modifier blend strength (0.0 - 2.0)", &s.metaTimecycleStrength, 0.0f, 2.0f, 0.05f, "%.2f")));
         v.push_back(markNew(makeAct("Apply Timecycle Modifier", "Applies selected GTA VI timecycle modifier & intensity", ActionId::MetaAtmoApplyTimecycle, "Apply TC")));
@@ -1735,12 +1648,18 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeSldI("Atmosphere JSON Slot (1-10)", "Save/load slot in scripts\\ShadesPresets\\atmo_N.json", &s.metaAtmoPresetSlot, 1, 10, 1, "Slot %d")));
         v.push_back(markNew(makeAct("Save Atmosphere Preset JSON", "Saves current weather, timecycle & sea level to JSON", ActionId::MetaAtmoSaveJson, "Save JSON")));
         v.push_back(markNew(makeAct("Load Atmosphere Preset JSON", "Loads saved atmosphere JSON preset immediately", ActionId::MetaAtmoLoadJson, "Load JSON")));
-        v.push_back(markNew(makeDynCyc("Explosion Tag Lab (68 GTA VI Tags)", "All 68 GTA VI explosion definitions with radius & force metadata", &s.metaExpTagIdx, &features::meta_tuning::g_explosionLabels)));
-        v.push_back(markNew(makeSldF("Explosion Damage Scale", "Blast scale multiplier (0.2x - 5.0x)", &s.metaExpRadiusScale, 0.2f, 5.0f, 0.2f, "%.1fx")));
-        v.push_back(markNew(makeSldF("Explosion Camera Shake", "Blast camera shake intensity (0.0 - 3.0)", &s.metaExpCamShake, 0.0f, 3.0f, 0.1f, "%.1f")));
-        v.push_back(markNew(makeAct("Fire Selected Explosion Tag Ahead", "Detonates chosen GTA VI explosion tag 22m ahead of camera", ActionId::MetaExplodeAheadTag, "Detonate")));
-        v.push_back(markNew(makeDynCyc("Ambient World Scenario (1,536 — Searchable!)", "All 1,536 named GTA VI ambient ped scenarios — press Enter/A to search", &s.metaScenarioIdx, &features::meta_tuning::g_scenarioLabels)));
-        v.push_back(markNew(makeAct("Play Selected World Scenario", "Starts selected GTA VI scenario in place on player", ActionId::MetaPlayWorldScenario, "Play")));
+
+        v.push_back(markNew(makeSec("OCEAN & FLOOD STUDIO")));
+        v.push_back(markNew(makeSldF("Water Sea Level Offset (Direct)", "Raises or drains global Leonida water height (-100m to +120m)", &s.v2WaterOffset, -100.0f, 120.0f, 1.0f, "%+.0f m")));
+        v.push_back(markNew(makeAct("Water Preset: Normal (0 m)", "Restores normal Leonida sea level (0 m)", ActionId::V2WaterPresetNormal, "0 m")));
+        v.push_back(markNew(makeAct("Water Preset: Ankle Deep (+3 m)", "Floods streets ankle-deep (+3 m)", ActionId::V2WaterPresetAnkle, "+3 m")));
+        v.push_back(markNew(makeAct("Water Preset: Flooded Vice City (+12 m)", "Submerges boulevards & beachfront (+12 m)", ActionId::V2WaterPresetFlood, "+12 m")));
+        v.push_back(markNew(makeAct("Water Preset: Atlantis (+45 m)", "Turns Vice City into a sunken city (+45 m)", ActionId::V2WaterPresetAtlantis, "+45 m")));
+        v.push_back(markNew(makeAct("Water Preset: Sky Ocean (+110 m)", "High-altitude skyscraper ocean (+110 m)", ActionId::V2WaterPresetSky, "+110 m")));
+        v.push_back(markNew(makeAct("Water Preset: Dry Ocean (-100 m)", "Drains the entire ocean floor (-100 m)", ActionId::V2WaterPresetDry, "-100 m")));
+        v.push_back(markNew(makeSldI("Ocean Storm Sea State (-1 def)", "Direct Beaufort sea wave state (0 calm -> 12 hurricane)", &s.v2SeaState, -1, 12, 1, "%d")));
+        v.push_back(makeTog("Calm Ocean Around Player", "WEATHER::SET_WATER_CALM_ZONE_ENTITY(player)", &s.calmOcean));
+        v.push_back(makeSldF("Wave Calm Decay Rate", "WEATHER::SET_OCEAN_WAVE_CALM_SCALER", &s.waveCalmDecay, 0.2f, 5.0f, 0.2f, "%.1fx"));
         g_tabs.push_back(std::move(tab));
     }
 
@@ -1748,11 +1667,9 @@ void buildMenuTreeLocked() {
     {
         MenuTab tab{ "Radio", "Radio", nullptr, NOD_ICON_RADIO, {} };
         auto& v = tab.items;
-        v.push_back(makeSec("RADIO STUDIO (26 STATIONS)"));
+        v.push_back(makeSec("RADIO STUDIO (143 STATIONS)"));
         v.push_back(markNew(makeDynCyc("All GTA VI Radio Stations (143 — Incl. Hidden!)", "24 wheel + 119 hidden stations from radio.json — press Enter/A to search", &s.metaRadioIdx, &features::meta_tuning::g_radioLabels)));
-        v.push_back(markNew(makeAct("Unlock & Tune Extended Station (143)", "Unlocks & tunes chosen station (even hidden/mission stations!)", ActionId::MetaTuneRadioStation, "Tune 143")));
-        v.push_back(makeCyc("Radio Station", "All 26 Leonida radio stations", &s.radioStationIdx, radioLabels));
-        v.push_back(makeAct("Tune Selected Station", "AUDIO::TUNE_PLAYER_RADIO", ActionId::TuneSelectedStation, "Tune"));
+        v.push_back(markNew(makeAct("Unlock & Tune Selected Station (143)", "Unlocks & tunes chosen station (even hidden/mission stations!)", ActionId::MetaTuneRadioStation, "Tune")));
         v.push_back(makeTog("Mobile Radio (On Foot)", "AUDIO::SET_PED_MOBILE_RADIO", &s.mobileRadio));
         v.push_back(makeTog("Mute Police Scanner Audio", "AUDIO::SET_POLICE_SCANNER_ENABLED(false)", &s.mutePoliceScanner));
         v.push_back(makeTog("Mute Nearby NPC Chatter (Aura)", "AUDIO::STOP_PED_SPEAKING on nearby NPCs", &s.muteNpcChatterAura));
@@ -1906,41 +1823,38 @@ void buildMenuTreeLocked() {
         { "BODY MORPH STUDIO (27 SLIDERS & SCALE)","Body Morph Studio (27 & Scale)", "27 real-time body morph sliders, presets & ped scale",      NOD_ICON_HEART },
         { "ANIMATIONS (113), EMOTES, WALKS & VOCALS", "Animations, Emotes & Vocals", "113 catalog anims, 24 emotes, 15 moods, walk styles & 13 vocals", NOD_ICON_BOLT },
         { "STATS EDITOR (214) & RELATIONSHIP / TEMPERAMENT", "Stats (214), Bond & Temp", "Direct 214-stat editor, Jason/Lucia bond & temperament", NOD_ICON_WRENCH },
-        { "CURATED LOCATIONS (152), SAFEHOUSES & VENUES","Curated Locations (152) & Safehouses", "152 categorized locations + GPS, 9 safehouses & 15 venues", NOD_ICON_HOUSE },
+        { "CURATED LOCATIONS (152)",              "Curated Locations (152)",        "152 categorized Leonida landmarks, safehouses & GPS routes", NOD_ICON_HOUSE },
         { "MLO INTERIORS (1,357) & WORLD LOCATIONS (879)","MLO Interiors (1,357) & World Locs", "1,357 positioned MLO interiors + 879 Leonida regions & streets", NOD_ICON_HOUSE },
         { "DIRECT ARMORY (142 WEAPONS) & INVENTORY ITEMS", "Direct Armory (142) & 1,353 Att", "Direct CWeaponInventory 142 weapons, 1,353 auto-matched attachments & 241 items", NOD_ICON_GUN },
         { "LIVE WEAPON BALLISTICS STUDIO (META TUNER)", "Live Weapon Ballistics Studio", "Direct CWeapon probe, damage/rate/recoil/knockback/projectile tuner & JSON presets", NOD_ICON_GUN },
-        { "VEHICLE CUSTOMIZER & TUNING STUDIO",   "Vehicle Customizer & Tuning",    "Compatible parts, direct shader RGB/rainbow, 4-ch neon, livery, grip & trackers", NOD_ICON_WRENCH },
+        { "VEHICLE CUSTOMIZER & TUNING STUDIO",   "Vehicle Customizer & Tuning",    "Compatible parts, direct shader RGB/rainbow, 4-ch neon, livery & trackers", NOD_ICON_WRENCH },
         { "LIVE VEHICLE HANDLING STUDIO (CHandlingData)", "Live Vehicle Handling Studio", "Direct CHandlingData RAM tuning, true gravity, aero downforce, drift & JSON presets", NOD_ICON_CAR },
         { "SHADESDATA OBJECT STUDIO (26,531 PROPS)", "ShadesData Object Studio (26,531)", "26,531 GTA VI props across 204 sets with automatic bounding-box ground snapping", NOD_ICON_STAR },
-        { "LIVE ATMOSPHERE STUDIO (168 WEATHERS & 4,564 TC)", "Live Atmosphere & FX Studio", "168 weathers, 4,564 timecycles, 68 explosion tags, 1,536 scenarios & JSON presets", NOD_ICON_WEATHER },
+        { "WEATHER, ATMOSPHERE & TIMECYCLES (168 / 4,564)", "Weather & 4,564 Timecycles", "168 weathers, 4,564 timecycles, Zeus storm, wind/rain & JSON presets", NOD_ICON_WEATHER },
+        { "OCEAN & FLOOD STUDIO",                 "Ocean & Flood Studio",           "Sea level (-100..+120m), 6 flood presets, storm waves & calm ocean", NOD_ICON_WORLD },
         { "STORY MISSION LAUNCHER (145 MISSIONS)","Story Mission Launcher (145)",   "Async-stream & launch all 145 story missions + stage control", NOD_ICON_STAR },
-        { "FLOOD WORLD, STORMS, FOV & LOD",       "Flood World, Storms, FOV & LOD", "Sea level (-100..+120m), 6 flood presets, storm waves, FOV & LOD", NOD_ICON_WORLD },
         { "MACRO SCRIPT RUNNER (.MS SCRIPTS)",    "Macro Script Runner (.ms)",      "Run custom .ms automation scripts from ShadesScripts\\",    NOD_ICON_WRENCH },
         { "MOVEMENT POWERS & COMBAT",             "Movement Powers & Combat",       "Super run, interior sprint, auto-sprint, jump & melee",     NOD_ICON_BOLT },
-        { "BODYGUARD SQUAD",                      "Bodyguard Squad",                "Recruit NPCs, 21 loadout kits, formations & vehicle seat",  NOD_ICON_WAYPOINT },
         { "WANTED, LAW & FACTIONS",               "Wanted, Law & Factions",         "Never wanted, 6-star cap, 17 factions, friendly gangs & wars", NOD_ICON_GUN },
         { "PARTNER AI (JASON / LUCIA)",           "Partner AI (Jason / Lucia)",     "Partner god mode, infinite ammo, arm kit & orders",         NOD_ICON_HEART },
-        { "ACTIONS, SCENARIOS, ARMOUR & QOL",     "Actions, Scenarios & QOL",       "28 ambient scenarios, 6-slot armour, QTE assist & QOL",     NOD_ICON_WRENCH },
+        { "ACTIONS, SCENARIOS, ARMOUR & QOL",     "Actions, Scenarios & QOL",       "1,536 world scenarios, 6-slot armour, QTE assist & QOL",    NOD_ICON_WRENCH },
         { "CHARACTER SWAP (STORY + ALL LIVE NPCS & ANIMALS)", "Character Swap (2,700+ Models)", "Story chars, all 2,453 NPCs, 261 animals, possess, clone & voice scanner", NOD_ICON_STAR },
-        { "MINIGAMES, ARCADES & ACTIVITIES",      "Minigames & 2,101 PS5 Coords",   "Zombie Arena, 36 activities + 1,535 Leonida Places + 566 Secrets!", NOD_ICON_WAYPOINT },
-        { "SCHIZOPHRENIC ARTHUR HORSE REINCARNATE", "Schizophrenic Arthur Horse Reincarnate", "Morph into GTA VI horse, recurring Arthur voices, speed & push aura", NOD_ICON_STAR },
+        { "MINIGAMES, ARCADES & ACTIVITIES",      "Minigames & 2,101 PS5 Coords",   "36 activities + 1,535 Leonida Places + 566 Secrets!",       NOD_ICON_WAYPOINT },
         { "ECONOMY & REAL CASH (WALLET / BANK / POCKET)", "Economy & Real Cash",    "Direct Wallet/Bank/Pocket cash deposits + rich NPC drops",  NOD_ICON_BOLT },
         { "SKILLS, UNLOCKS & MINIGAMES",          "Skills, Unlocks & Minigames",    "Max all attributes, 155 awards & instant hold/QTE assist",  NOD_ICON_WRENCH },
         { "QUICK TELEPORT & SAVED SLOTS",         "Quick Teleport & Saved Slots",   "Waypoint, forward, nudge, nearest vehicle & 5 slots",       NOD_ICON_WAYPOINT },
         { "KEYPAD & SAFE CODES (21 LOCATIONS)",   "Keypad & Safe Codes",            "Proximity code HUD & 21 Leonida keypad/safe warps",         NOD_ICON_STAR },
         { "NOCLIP, MAP & LIVE COORDS",            "Noclip, Map & Live Coords",      "Free-fly noclip, freeze, fog-of-war reveal & GPS tools",    NOD_ICON_BOLT },
-        { "LOADOUTS, AMMO & EXPLOSIONS",          "Loadouts, Ammo & Explosions",    "21 kits, bottomless clip, inf ammo, 33 ammo refill & 28 blasts", NOD_ICON_GUN },
+        { "LOADOUTS, AMMO & EXPLOSIONS",          "Loadouts, Ammo & Explosions",    "21 kits, bottomless clip, inf ammo, 33 ammo & 68 blast tags", NOD_ICON_GUN },
         { "SPECIAL GUNS & TELEKINESIS",           "Special Guns & Telekinesis",     "All 21 impact guns, 6 VFX blasts, gravity gun & slow-mo",   NOD_ICON_BOLT },
         { "AIM ASSIST & CROSSHAIR",               "Aim Assist & Crosshair",         "Pure-native ADS aim assist, LOS check, FOV & crosshair",    NOD_ICON_WAYPOINT },
-        { "ADVANCED COMBAT & BALLISTICS",         "Advanced Combat & Ballistics",   "One-hit kill, non-lethal, no recoil, triggerbot & hitmarker", NOD_ICON_GUN },
-        { "PROTECTION, SHADERS & REPAIR",         "Protection, Mods & Presets",     "Invincible, infinite fuel, 199 presets, 20 recipes & repair", NOD_ICON_WRENCH },
-        { "HANDLING, BOOST, STUNTS & AUTOPILOT",  "Handling, Boost & Autopilot",    "Horn boost, super brake, cruise, stunts, drift & water",    NOD_ICON_BOLT },
+        { "ADVANCED COMBAT & BALLISTICS",         "Advanced Combat & Ballistics",   "One-hit kill, non-lethal, triggerbot & DX12 hitmarker",     NOD_ICON_GUN },
+        { "PROTECTION, SHADERS & REPAIR",         "Protection, Presets & Repair",   "Invincible, infinite fuel, max upgrade, 199 presets & repair", NOD_ICON_WRENCH },
+        { "HANDLING, BOOST, STUNTS & AUTOPILOT",  "Handling, Boost, Fly & Stunts",  "Horn boost, Vehicle Fly, super brake, cruise, stunts & water", NOD_ICON_BOLT },
         { "UTILITIES, SEATS, DOORS, ELS & TOW",   "Utilities, Doors, ELS & Tow",    "Doors, windows, underglow, ELS, Cargobob, tow & trains",    NOD_ICON_CAR },
-        { "VEHICLE FLIGHT & TUNING",              "Vehicle Flight & Tuning",        "Vehicle fly mode (KB + controller), super downforce & max upgrade", NOD_ICON_BOLT },
         { "PHYSICS & TIME",                       "Physics & Time",                 "Panic calm, time scale, gravity, blackout & traffic",       NOD_ICON_BOLT },
         { "CROWD & CHAOS SANDBOX (SUBFOLDERS)",   "Crowd & Chaos Sandbox",          "7 organized chaos subfolders (vortex, dance, EMP, zombies)", NOD_ICON_STAR },
-        { "CAMERA, FILTERS & VISUALS",            "Camera, Filters & Visuals",      "95 timecycles, 16 screen filters, 4 FPS presets & rigs",    NOD_ICON_STAR },
+        { "CAMERA, FILTERS & VISUALS",            "Camera, FOV, LOD & Visuals",     "Live FOV, LOD scale, Night Vision, 4 FPS presets & cam rigs", NOD_ICON_STAR },
         { "ESP, RARE ANIMALS & CHAMS",            "ESP, Rare Animals & Chams",      "DX12 & OOTB Sprite ESP, 250 animal species & 3D chams",     NOD_ICON_WAYPOINT },
         { "POPULATION",                           "Population & Ghost Town",        "Ghost Town, Ghost Highway, direct ped/traffic density & refills", NOD_ICON_WORLD },
         { "PARTICLE FX & GHOST RIDER",            "Particle FX & Ghost Rider 2.0",  "Ghost Rider 2.0, 33 loops, 32 bursts, 22 impacts, color & motion", NOD_ICON_BOLT },
@@ -1953,8 +1867,7 @@ void buildMenuTreeLocked() {
         { "WEAPONS, PICKUPS & CLEANUP",           "Weapons, Pickups & Cleanup",     "Ground weapon drop + Delete Last / Delete All spawned",       NOD_ICON_GUN },
         { "OBJECT SPOONER & ATTACHMENT",          "Object Spooner & Attachment",    "Select, attach to 7 bones, live Z/yaw, freeze, bring & remove", NOD_ICON_WRENCH },
         { "CLOCK & CALENDAR",                     "Clock & Calendar",               "Time presets, freeze clock, system sync & seasons",         NOD_ICON_STAR },
-        { "WEATHER & OCEAN (25 PRESETS)",         "Weather & Ocean (25 Presets)",   "25 Leonida weathers, Zeus aura, rain, wind & calm ocean",   NOD_ICON_WEATHER },
-        { "RADIO STUDIO (26 STATIONS)",           "Radio Studio & Music Cues",      "26 stations, 15 dynamic music cues, mobile radio & skip",   NOD_ICON_RADIO },
+        { "RADIO STUDIO (143 STATIONS)",          "Radio Studio (143 Stations)",    "All 143 wheel & hidden stations, 15 music cues & mobile radio", NOD_ICON_RADIO },
         { "SCANNER, SPEECH & HORNS",              "Scanner, Speech & Horns",        "Police scanner APBs, expanded voice lines, chirp & horns",  NOD_ICON_BOLT },
         { "NOW PLAYING",                          "Now Playing",                    "Live tuned station, track progress & playback status",   NOD_ICON_STAR },
         { "SHADES UI & APPEARANCE",               "Shades UI & Appearance",         "6 themes, 3 layouts, banners, shimmer & spring motion",  NOD_ICON_STAR },
@@ -2198,26 +2111,6 @@ static void renderHudOverlays(const NodDrawApi* d, const NodInput* in, const The
         d->drawText(d->user, kx + 10.0f * sc, ky + 22.0f * sc, 12.5f * sc, col(th.success, 1.0f), l2);
     }
 
-    // 5b. Compact Arthur Morgan / Rideable Horse HUD Pill (Bottom-Center when mounted or Dead Eye active)
-    if (hud.arthurHorseMounted || hud.arthurDeadEye) {
-        const float aw = 340.0f * sc, ah = 36.0f * sc, ax = (W - aw) * 0.5f, ay = H - ah - 18.0f * sc;
-        NodColor rim = hud.arthurDeadEye ? NodColor{ 0.94f, 0.62f, 0.14f, 0.95f } : col(th.accent, 0.85f);
-        d->fillRect(d->user, ax, ay, aw, ah, col(th.bg, 0.88f), 8.0f);
-        d->strokeRect(d->user, ax, ay, aw, ah, rim, 1.2f, 8.0f);
-        char l1[96];
-        std::snprintf(l1, sizeof(l1), "%s%s%s",
-            hud.arthurDeadEye ? "[DEAD EYE]  " : "",
-            hud.arthurHorseMounted ? hud.arthurHorseStatus : "ARTHUR MORGAN MODE",
-            hud.arthurHorseMounted ? "" : "  |  H: Whistle");
-        drawTextCenter(d, W * 0.5f, ay + 6.0f * sc, 11.0f * sc, rim, l1);
-        if (hud.arthurHorseMounted) {
-            const char* ctrl = hud.controllerConnected
-                ? "Schizo Arthur Horse | A: Spur | RB: Calm | Y: Restore Human"
-                : "Schizo Arthur Horse | Shift: Spur | C: Calm | F: Restore Human";
-            drawTextCenter(d, W * 0.5f, ay + 21.0f * sc, 9.2f * sc, col(th.muted, 0.92f), ctrl);
-        }
-    }
-
     // 6. Ultra-Minimalistic Car-Only Speedometer (Bottom-Right — hidden on foot!)
     if (g_state.showMiniHud && hud.inVehicle) {
         float spd = hud.useMetric ? (hud.speedMps * 3.6f) : (hud.speedMps * 2.23694f);
@@ -2334,19 +2227,27 @@ static void drawViceSunsetPalmsBg(const NodDrawApi* d, float x, float y, float w
     d->fillRect(d->user, x, y, w, h, colRgb(38/255.f, 14/255.f, 54/255.f, 0.46f * alpha), std::min(r, 8.0f));
 }
 
-// Single-line clip-free truncated text (avoids nested DX12 pushClip calls!)
+// Single-line clip-free truncated text (zero heap allocations, O(log N) binary search)
 static void drawTextFit(const NodDrawApi* d, float x, float y, float maxW, float sz, NodColor c, const char* txt) {
     if (!txt || !txt[0] || maxW <= 6.0f) return;
     if (d->measureText(d->user, sz, txt) <= maxW) {
         d->drawText(d->user, x, y, sz, c, txt);
         return;
     }
-    std::string s(txt);
-    while (s.size() > 2 && d->measureText(d->user, sz, (s + "..").c_str()) > maxW) {
-        s.pop_back();
+    char buf[256];
+    size_t len = std::strlen(txt);
+    if (len > sizeof(buf) - 4) len = sizeof(buf) - 4;
+    size_t lo = 0, hi = len;
+    while (lo < hi) {
+        size_t mid = (lo + hi + 1) >> 1;
+        std::memcpy(buf, txt, mid);
+        buf[mid] = '.'; buf[mid + 1] = '.'; buf[mid + 2] = '\0';
+        if (d->measureText(d->user, sz, buf) <= maxW) lo = mid;
+        else hi = mid - 1;
     }
-    s += "..";
-    d->drawText(d->user, x, y, sz, c, s.c_str());
+    std::memcpy(buf, txt, lo);
+    buf[lo] = '.'; buf[lo + 1] = '.'; buf[lo + 2] = '\0';
+    d->drawText(d->user, x, y, sz, c, buf);
 }
 
 static bool isBookmarksTab() {

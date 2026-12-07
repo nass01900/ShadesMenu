@@ -1,4 +1,5 @@
 #include "features/ptfx_spooner_fx.h"
+#include "engine/math_utils.h"
 #include "engine/world_pools.h"
 #include "natives.h"
 #include "data/extra_natives.h"
@@ -18,37 +19,8 @@ namespace shades::features::ptfx_spooner {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
+using namespace shades::math;
 constexpr float kTwoPi = 6.28318530717958647692f;
-constexpr float kDeg2Rad = kPi / 180.0f;
-
-inline Vec3 forwardFromHeading(float hDeg) {
-    float r = hDeg * kDeg2Rad;
-    return Vec3{ -std::sin(r), std::cos(r), 0.0f };
-}
-
-inline Vec3 vAdd(Vec3 a, Vec3 b) { return Vec3{ a.x + b.x, a.y + b.y, a.z + b.z }; }
-inline Vec3 vSub(Vec3 a, Vec3 b) { return Vec3{ a.x - b.x, a.y - b.y, a.z - b.z }; }
-inline Vec3 vMul(Vec3 a, float s) { return Vec3{ a.x * s, a.y * s, a.z * s }; }
-inline float vLenSq(Vec3 a) { return a.x * a.x + a.y * a.y + a.z * a.z; }
-
-inline void hsvToRgb(float h, float s, float v, float& r, float& g, float& b) {
-    h = std::fmod(std::fabs(h), 1.0f);
-    float c = v * s;
-    float x = c * (1.0f - std::fabs(std::fmod(h * 6.0f, 2.0f) - 1.0f));
-    float m = v - c;
-    float rr = 0.0f, gg = 0.0f, bb = 0.0f;
-    int hi = (int)(h * 6.0f) % 6;
-    switch (hi) {
-        case 0: rr = c; gg = x; bb = 0; break;
-        case 1: rr = x; gg = c; bb = 0; break;
-        case 2: rr = 0; gg = c; bb = x; break;
-        case 3: rr = 0; gg = x; bb = c; break;
-        case 4: rr = x; gg = 0; bb = c; break;
-        default: rr = c; gg = 0; bb = x; break;
-    }
-    r = rr + m; g = gg + m; b = bb + m;
-}
 
 static uint32_t g_rngState = 0x5EED1234u;
 inline float rand01() {

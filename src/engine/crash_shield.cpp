@@ -29,7 +29,6 @@ static const char* kSlotNames[(int)Slot::Count] = {
     "CharSwap",
     "CombatVeh",
     "SceneCreator",
-    "Arthur",
     "Telemetry",
     "InventoryArmory",
     "WardrobeMorphs",

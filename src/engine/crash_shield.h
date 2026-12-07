@@ -25,7 +25,6 @@ enum class Slot : int {
     CharSwap,
     CombatVeh,
     SceneCreator,
-    Arthur,
     Telemetry,
     InventoryArmory,
     WardrobeMorphs,

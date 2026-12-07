@@ -562,12 +562,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
-    // 3. Auto-Keep Minimum Wallet & Rich NPC Loot Drops
+    // 3. Rich NPC Loot Drops
     if (++g_moneyTick >= 25) {
         g_moneyTick = 0;
-        if (s.keepMinCash && s.targetCashAmount > 0) {
-            N::PED::SET_PED_MONEY(playerPed, s.targetCashAmount);
-        }
         if (s.richNpcDrops) {
             static ShviGuid s_pbuf[128];
             int pn = E::pools::getAllPeds(s_pbuf, 128);
@@ -578,28 +575,6 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 float dx = ep.x - pPos.x, dy = ep.y - pPos.y;
                 if (dx * dx + dy * dy < 35.0f * 35.0f) {
                     N::PED::SET_PED_MONEY(p, s.npcDropCashAmount);
-                }
-            }
-        }
-    }
-
-    // 4. Instant Vehicle Hotwire Skip
-    if (s.instantHotwireSkip) {
-        if (veh.valid() && N::ENTITY::DOES_ENTITY_EXIST(veh)) {
-            N::VEHICLE::SET_VEHICLE_NEEDS_HOTWIRE(veh, false);
-            N::VEHICLE::SET_VEHICLE_DOORS_LOCKED(veh, 1);
-            N::VEHICLE::SET_VEHICLE_ENGINE_ON(veh, true, true, false);
-        } else if (N::PED::IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE(playerPed)) {
-            static ShviGuid s_vbuf[64];
-            int vn = E::pools::getAllVehicles(s_vbuf, 64);
-            for (int i = 0; i < vn; ++i) {
-                Vehicle v(s_vbuf[i]);
-                if (!N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                Vec3 vp = N::ENTITY::GET_ENTITY_COORDS(v, true);
-                float dx = vp.x - pPos.x, dy = vp.y - pPos.y;
-                if (dx * dx + dy * dy < 36.0f) {
-                    N::VEHICLE::SET_VEHICLE_NEEDS_HOTWIRE(v, false);
-                    N::VEHICLE::SET_VEHICLE_DOORS_LOCKED(v, 1);
                 }
             }
         }
@@ -811,23 +786,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             return true;
         }
 
-        case ActionId::CashAdd10k:
-            if (void* lp = shades::engine::rage::getLocalPlayerPed()) shades::engine::rage::invAddCash(lp, 10000u);
-            pushToast("Added +$10,000 to Wallet!");
-            return true;
-        case ActionId::CashAdd100k:
-            if (void* lp = shades::engine::rage::getLocalPlayerPed()) shades::engine::rage::invAddCash(lp, 100000u);
-            pushToast("Added +$100,000 to Wallet!");
-            return true;
-        case ActionId::CashAdd1m:
-            if (void* lp = shades::engine::rage::getLocalPlayerPed()) shades::engine::rage::invAddCash(lp, 1000000u);
-            pushToast("Added +$1,000,000 to Wallet!");
-            return true;
-        case ActionId::CashApplyExact:
-            N::PED::SET_PED_MONEY(playerPed, std::max(0, s.targetCashAmount));
-            pushToast("Wallet applied: $" + std::to_string(std::max(0, s.targetCashAmount)));
-            return true;
-
         case ActionId::MaxAllPlayerSkills: {
             N::PED::SET_PED_MAX_HEALTH(playerPed, 500);
             N::ENTITY::SET_ENTITY_HEALTH(playerPed, 500);
@@ -855,14 +813,6 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             N::WEAPON::REFILL_AMMO_IN_CURRENT_PED_WEAPON(playerPed);
             pushToast("Granted all 21 weapon kits & refilled all 33 ammo types!");
-            return true;
-        }
-        case ActionId::UnlockAllRadioStations: {
-            int cnt = 0;
-            for (const auto& r : data::kRadioPresets) {
-                if (r.hash != 0) { N::AUDIO::UNLOCK_RADIO_STATION(r.hash); ++cnt; }
-            }
-            pushToast("Unlocked all " + std::to_string(cnt) + " Leonida radio stations!");
             return true;
         }
         case ActionId::UnlockAllProgressionAwards: {

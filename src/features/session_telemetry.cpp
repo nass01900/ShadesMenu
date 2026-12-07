@@ -244,7 +244,7 @@ static void writeBugMark(const ShadesState& s, Ped playerPed, Vehicle veh, bool 
         s.godMode ? 1 : 0, s.superRun ? 1 : 0, s.superRunSpeed, s.superJumpMult,
         s.superPunch ? 1 : 0, s.explosiveMelee ? 1 : 0, s.bowlingBallCrowd ? 1 : 0,
         s.espPeds ? 1 : 0, s.espVehicles ? 1 : 0, s.espItems ? 1 : 0, s.espWildlife ? 1 : 0,
-        s.fireRateMult,
+        s.metaWepLiveEnabled ? s.metaWepFireRateMult : 1.0f,
         E::pools::getLiveCount(0), E::pools::getLiveCount(1), E::pools::getLiveCount(2));
     writeLine("BUG_MARK_STATE", togBuf, false);
 

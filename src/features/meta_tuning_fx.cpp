@@ -1,6 +1,7 @@
 #include "features/meta_tuning_fx.h"
 #include "features/spawner_fx.h"
 #include "data/shades_data.h"
+#include "engine/math_utils.h"
 #include "engine/meta_editor.h"
 #include "engine/rage_engine.h"
 #include "engine/world_pools.h"
@@ -415,14 +416,7 @@ static bool loadAtmoPresetJson(ShadesState& s) {
     return true;
 }
 
-static Vec3 camForwardVec() {
-    // GTA VI GET_GAMEPLAY_CAM_ROT(2) already returns radians (pitch=x, yaw=z)
-    Vec3 rot = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);
-    float pitch = rot.x;
-    float yaw   = rot.z;
-    float cp    = std::cos(pitch);
-    return Vec3{ -std::sin(yaw) * cp, std::cos(yaw) * cp, std::sin(pitch), 0.0f };
-}
+using shades::math::camForwardVec;
 
 } // namespace
 

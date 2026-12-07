@@ -841,7 +841,6 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
     if (!in->mouseDown || ddOpen) {
         g_dragSlider = nullptr;
         g_gizmoDragAxis = -1;
-        s.sceneDragAxis = -1;
     } else if (g_dragSlider && hasPtr) {
         float t = std::clamp((mx - g_dragBarX) / std::max(1.0f, g_dragBarW), 0.0f, 1.0f);
         float raw = g_dragMinV + t * (g_dragMaxV - g_dragMinV);
@@ -1167,7 +1166,6 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
                     g_gizmoDragAxis = g_gizmoHoverAxis;
                     g_gizmoPrevMx = mx;
                     g_gizmoPrevMy = my;
-                    s.sceneDragAxis = g_gizmoDragAxis;
                 } else if (clicked && inOpenVp) {
                     s.sceneViewportClickNX = mx / std::max(1.0f, W);
                     s.sceneViewportClickNY = my / std::max(1.0f, H);
@@ -2717,7 +2715,6 @@ void onClose() {
     g_scenSearchFocused = false;
     g_gizmoHoverAxis = -1;
     g_gizmoDragAxis = -1;
-    g_state.sceneDragAxis = -1;
     g_outDragArmed = false;
     g_outDragging = false;
     g_outDragSrcUid = 0;

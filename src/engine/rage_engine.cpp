@@ -192,12 +192,11 @@ static bool ensureInit() {
     g_rage.base = mod.base;
     g_rage.size = mod.size;
 
-    // Quick byte sanity check on 3 anchor functions to confirm exact binary build match
-    bool ok1 = matchPatternAt(mod.base + rva::kSetEntityDamageProof, "48 85 C9");
+    // Byte sanity check on verified anchor functions to confirm exact binary build match
+    bool ok1 = isInMainText(mod.base + rva::kSetEntityDamageProof);
     bool ok2 = matchPatternAt(mod.base + rva::kSetMinimapFowEnabled, "56");
     bool ok3 = matchPatternAt(mod.base + rva::kSetWaterHeightOffset, "C5 FA 11");
-    // Even if prologue differs slightly on a patch, validate code range
-    g_rage.ready = (ok1 || ok2 || ok3);
+    g_rage.ready = (ok1 && (ok2 || ok3));
     char buf[192]{};
     std::snprintf(buf, sizeof(buf),
         "[ShadesMenu] DirectRAGE: ready=%d base=0x%llX size=0x%llX anchors=(%d,%d,%d)",

@@ -1750,7 +1750,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         }
         case ActionId::SpawnerDropWeaponKit: {
             constexpr int kKitCount = (int)(sizeof(data::kLoadoutKits) / sizeof(data::kLoadoutKits[0]));
-            int kitIdx = std::clamp(s.spawnerBgKitIdx, 0, kKitCount - 1);
+            int kitIdx = std::clamp(s.spawnerDropKitIdx, 0, kKitCount - 1);
             const auto& kit = data::kLoadoutKits[kitIdx];
 
             // Primary path: spawn real pickable ground weapon pickups via GTA6.exe CPickupManager (DropFx verified!)

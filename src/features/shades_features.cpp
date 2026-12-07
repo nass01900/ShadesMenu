@@ -1,10 +1,13 @@
 #include "features/shades_features.h"
+#include "features/config_ini.h"
+#include "features/chopshop_fx.h"
+#include "features/zombie_chaos_fx.h"
+#include "features/esp_hud_fx.h"
 #include "features/ptfx_spooner_fx.h"
 #include "features/spawner_fx.h"
 #include "features/charswap_economy_fx.h"
 #include "features/combat_veh_tweaks_fx.h"
 #include "features/scene_creator_fx.h"
-#include "features/arthur_morgan_fx.h"
 #include "features/session_telemetry.h"
 #include "features/inventory_armory_fx.h"
 #include "features/wardrobe_morphs_fx.h"
@@ -22,6 +25,7 @@
 #include "data/leonida_extracted.h"
 #include "data/leonida_places.h"
 #include "engine/crash_shield.h"
+#include "engine/math_utils.h"
 #include "engine/rage_engine.h"
 #include "engine/script_ctx.h"
 #include "engine/world_pools.h"
@@ -47,219 +51,12 @@ using namespace shvi;
 namespace N = shvi::natives;
 
 namespace shades {
-
-std::mutex                g_mutex;
-ShadesState               g_state;
-HudSnapshot               g_hud;
-std::vector<ActionId>     g_pendingActions;
-std::vector<ToastEntry>   g_toasts;
-std::vector<std::string>  g_bookmarks;
-std::vector<KeybindEntry> g_keybinds;
-std::atomic<bool>         g_menuOpen{ false };
-const NodHostBridge*      g_bridge = nullptr;
-
-static std::atomic<bool> g_configSavePending{ false };
-
-void requestConfigSave() {
-    g_configSavePending.store(true, std::memory_order_release);
-}
-
-void resetStateDefaults() {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    g_state = ShadesState{};
-}
-
-static std::string getIniPath() {
-    HMODULE hm = nullptr;
-    char modPath[MAX_PATH]{};
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(&getIniPath), &hm) &&
-        GetModuleFileNameA(hm, modPath, MAX_PATH) > 0)
-    {
-        std::string dir(modPath);
-        size_t sl = dir.find_last_of("\\/");
-        if (sl != std::string::npos) dir.resize(sl);
-        return dir + "\\ShadesMenu.ini";
-    }
-    if (g_bridge && g_bridge->getConfigDir) {
-        const char* dir = g_bridge->getConfigDir();
-        if (dir && dir[0]) return std::string(dir) + "\\ShadesMenu.ini";
-    }
-    return "ShadesMenu.ini";
-}
-
-void saveConfigIni(bool showToast) {
-    ShadesState s;
-    std::vector<std::string> bms;
-    std::vector<KeybindEntry> kbs;
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        s = g_state;
-        bms = g_bookmarks;
-        kbs = g_keybinds;
-    }
-    std::ofstream f(getIniPath());
-    if (!f) { if (showToast) pushToast("Failed to open ShadesMenu.ini"); return; }
-    f << "[ShadesMenu]\n"
-      << "themeIdx=" << s.themeIdx << "\n"
-      << "layoutIdx=" << s.layoutIdx << "\n"
-      << "bannerStyleIdx=" << s.bannerStyleIdx << "\n"
-      << "cornerRadius=" << s.cornerRadius << "\n"
-      << "panelAlpha=" << s.panelAlpha << "\n"
-      << "uiScale=" << s.uiScale << "\n"
-      << "menuPosX=" << s.menuPosX << "\n"
-      << "menuPosY=" << s.menuPosY << "\n"
-      << "expShimmer=" << (s.expShimmer ? 1 : 0) << "\n"
-      << "expActiveHud=" << (s.expActiveHud ? 1 : 0) << "\n"
-      << "expSpring=" << (s.expSpring ? 1 : 0) << "\n"
-      << "expCompact=" << (s.expCompact ? 1 : 0) << "\n"
-      << "lockControlsOpen=" << (s.lockControlsOpen ? 1 : 0) << "\n"
-      << "controllerMenuNav=" << (s.controllerMenuNav ? 1 : 0) << "\n"
-      << "controllerOpenCombo=" << (s.controllerOpenCombo ? 1 : 0) << "\n"
-      << "autoMatchUnits=" << (s.autoMatchUnits ? 1 : 0) << "\n"
-      << "extraToggleKeyIdx=" << s.extraToggleKeyIdx << "\n"
-      << "showMiniHud=" << (s.showMiniHud ? 1 : 0) << "\n"
-      << "showTacticalRadar=" << (s.showTacticalRadar ? 1 : 0) << "\n"
-      << "showTopCompass=" << (s.showTopCompass ? 1 : 0) << "\n"
-      << "showAimInspector=" << (s.showAimInspector ? 1 : 0) << "\n"
-      << "sessionTelemetryLog=" << (s.sessionTelemetryLog ? 1 : 0) << "\n"
-      << "godMode=" << (s.godMode ? 1 : 0) << "\n"
-      << "neverWanted=" << (s.neverWanted ? 1 : 0) << "\n"
-      << "infStamina=" << (s.infStamina ? 1 : 0) << "\n"
-      << "noReload=" << (s.noReload ? 1 : 0) << "\n"
-      << "vehInvincible=" << (s.vehInvincible ? 1 : 0) << "\n"
-      << "bodyMuscleSave=" << s.bodyMuscleSave << "\n"
-      << "bodyWeightSave=" << s.bodyWeightSave << "\n"
-      << "strengthStatSave=" << s.strengthStatSave << "\n"
-      << "bodyHealthStatSave=" << s.bodyHealthStatSave << "\n"
-      << "bodyStaminaStatSave=" << s.bodyStaminaStatSave << "\n"
-      << "relLevelSave=" << s.relLevelSave << "\n"
-      << "relScoreSave=" << s.relScoreSave << "\n"
-      << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n";
-    for (int i = 0; i < (int)s.savedSlots.size(); ++i) {
-        f << "slot" << i << "Valid=" << (s.savedSlots[i].valid ? 1 : 0) << "\n"
-          << "slot" << i << "X=" << s.savedSlots[i].x << "\n"
-          << "slot" << i << "Y=" << s.savedSlots[i].y << "\n"
-          << "slot" << i << "Z=" << s.savedSlots[i].z << "\n";
-    }
-    for (const auto& bm : bms) {
-        if (!bm.empty()) f << "bookmark=" << bm << "\n";
-    }
-    for (const auto& kb : kbs) {
-        if (kb.vk != 0 && !kb.itemLabel.empty()) {
-            f << "bind=" << kb.vk << "|" << kb.itemLabel << "\n";
-        }
-    }
-    if (showToast) pushToast("Saved ShadesMenu.ini (Settings, Body, Bookmarks & Keybinds)");
-}
-
-void loadConfigIni() {
-    std::ifstream f(getIniPath());
-    if (!f) return;
-    std::string line;
-    ShadesState s;
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        s = g_state;
-    }
-    std::vector<std::string> bms;
-    std::vector<KeybindEntry> kbs;
-    while (std::getline(f, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        std::string v = line.substr(eq + 1);
-        auto asInt = [&]() { return std::atoi(v.c_str()); };
-        auto asFlt = [&]() { return (float)std::atof(v.c_str()); };
-        auto asBool = [&]() { return asInt() != 0; };
-        if (k == "themeIdx") s.themeIdx = std::clamp(asInt(), 0, 5);
-        else if (k == "layoutIdx") s.layoutIdx = std::clamp(asInt(), 0, 2);
-        else if (k == "bannerStyleIdx") s.bannerStyleIdx = std::clamp(asInt(), 0, 3);
-        else if (k == "cornerRadius") s.cornerRadius = std::clamp(asFlt(), 0.0f, 14.0f);
-        else if (k == "panelAlpha") s.panelAlpha = std::clamp(asFlt(), 0.70f, 0.98f);
-        else if (k == "uiScale") s.uiScale = std::clamp(asFlt(), 0.80f, 1.35f);
-        else if (k == "menuPosX") s.menuPosX = std::clamp(asFlt(), 0.0f, 100.0f);
-        else if (k == "menuPosY") s.menuPosY = std::clamp(asFlt(), 0.0f, 100.0f);
-        else if (k == "expShimmer") s.expShimmer = asBool();
-        else if (k == "expActiveHud") s.expActiveHud = asBool();
-        else if (k == "expSpring") s.expSpring = asBool();
-        else if (k == "expCompact") s.expCompact = asBool();
-        else if (k == "lockControlsOpen") s.lockControlsOpen = asBool();
-        else if (k == "controllerMenuNav") s.controllerMenuNav = asBool();
-        else if (k == "controllerOpenCombo") s.controllerOpenCombo = asBool();
-        else if (k == "autoMatchUnits") s.autoMatchUnits = asBool();
-        else if (k == "extraToggleKeyIdx") s.extraToggleKeyIdx = std::clamp(asInt(), 0, 6);
-        else if (k == "showMiniHud") s.showMiniHud = asBool();
-        else if (k == "showTacticalRadar") s.showTacticalRadar = asBool();
-        else if (k == "showTopCompass") s.showTopCompass = asBool();
-        else if (k == "showAimInspector") s.showAimInspector = asBool();
-        else if (k == "sessionTelemetryLog") s.sessionTelemetryLog = asBool();
-        else if (k == "godMode") s.godMode = asBool();
-        else if (k == "neverWanted") s.neverWanted = asBool();
-        else if (k == "infStamina") s.infStamina = asBool();
-        else if (k == "noReload") s.noReload = asBool();
-        else if (k == "vehInvincible") s.vehInvincible = asBool();
-        else if (k == "bodyMuscleSave") { s.bodyMuscleSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "bodyWeightSave") { s.bodyWeightSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "strengthStatSave") { s.strengthStatSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "bodyHealthStatSave") { s.bodyHealthStatSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "bodyStaminaStatSave") { s.bodyStaminaStatSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "relLevelSave") { s.relLevelSave = std::clamp(asInt(), 1, 4); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "relScoreSave") { s.relScoreSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
-        else if (k == "bodyAutoLockSave") s.bodyAutoLockSave = asBool();
-        else if (k.size() >= 6 && k.rfind("slot", 0) == 0 && k[4] >= '0' && k[4] <= '4') {
-            int si = k[4] - '0';
-            std::string suf = k.substr(5);
-            if (suf == "Valid") s.savedSlots[si].valid = asBool();
-            else if (suf == "X") s.savedSlots[si].x = asFlt();
-            else if (suf == "Y") s.savedSlots[si].y = asFlt();
-            else if (suf == "Z") s.savedSlots[si].z = asFlt();
-        }
-        else if (k == "bookmark" && !v.empty()) {
-            if (std::find(bms.begin(), bms.end(), v) == bms.end()) {
-                bms.push_back(v);
-            }
-        } else if (k == "bind") {
-            auto bar = v.find('|');
-            if (bar != std::string::npos) {
-                uint32_t vk = static_cast<uint32_t>(std::strtoul(v.substr(0, bar).c_str(), nullptr, 10));
-                std::string lbl = v.substr(bar + 1);
-                if (vk != 0 && !lbl.empty()) kbs.push_back(KeybindEntry{ vk, std::move(lbl) });
-            }
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        g_state = s;
-        g_bookmarks = std::move(bms);
-        g_keybinds = std::move(kbs);
-    }
-}
-
 namespace features {
 
 namespace {
 
-static constexpr float kPi = 3.14159265359f;
-static constexpr float kDeg2Rad = kPi / 180.0f;
-
-inline Vec3 vAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z, 0.0f }; }
-inline Vec3 vSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z, 0.0f }; }
-inline Vec3 vScale(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s, 0.0f }; }
-inline float vLen(Vec3 a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
-inline float vDist(Vec3 a, Vec3 b) { float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z; return std::sqrt(dx * dx + dy * dy + dz * dz); }
+using namespace shades::math;
 template <typename... A> static void shviLogf(const char* fmt, A... a) { char b[256]{}; std::snprintf(b, sizeof(b), fmt, a...); shviLog(b); }
-inline Vec3 vNorm(Vec3 a) { float l = vLen(a); return (l > 0.0001f) ? vScale(a, 1.0f / l) : Vec3{ 0, 1, 0, 0 }; }
-
-static Vec3 camForwardVec() {
-    // GET_GAMEPLAY_CAM_ROT(2) returns RADIANS in GTA VI (verified from NodMenu.asi)!
-    Vec3 rot = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);
-    float rx = rot.x;
-    float rz = rot.z;
-    float cx = std::cos(rx);
-    return Vec3{ -std::sin(rz) * cx, std::cos(rz) * cx, std::sin(rx), 0.0f };
-}
 
 static bool raycastFromCam(Entity ignore, float maxDist, Vec3& outHitPos, Entity& outHitEnt) {
     Vec3 camPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
@@ -322,44 +119,10 @@ static void colorFromPreset(int idx, float timeSec, int& r, int& g, int& b) {
     }
 }
 
-static const char* resolveEntityDisplayName(Entity ent, int entType, uint64_t modelHash, data::AnimalRarity* outRarity = nullptr) {
-    if (outRarity) *outRarity = data::AnimalRarity::Normal;
-    if (entType == 2) { // Vehicle
-        if (const char* n = data::lookupVehicleByModel(modelHash)) return n;
-        Hash disp = N::VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(modelHash);
-        if (const char* n = data::lookupVehicleByDisplay(disp)) return n;
-        return "Vehicle";
-    }
-    if (entType == 1) { // Ped / Animal
-        if (const auto* an = data::lookupAnimal(modelHash)) {
-            if (outRarity) *outRarity = an->rarity;
-            return an->name;
-        }
-        if (const char* n = data::lookupNpcByModel(modelHash)) return n;
-        return N::PED::GET_IS_ANIMAL(ent) ? "Animal" : "NPC";
-    }
-    if (const char* n = data::lookupLootByModel(modelHash)) return n;
-    return nullptr;
-}
-
-static bool worldToScreenNorm(const float vp[16], Vec3 p, float& outNx, float& outNy) {
-    float cx = vp[0] * p.x + vp[4] * p.y + vp[8]  * p.z + vp[12];
-    float cy = vp[1] * p.x + vp[5] * p.y + vp[9]  * p.z + vp[13];
-    float cw = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
-    if (cw < 0.05f) return false;
-    float nx = cx / cw;
-    float ny = cy / cw;
-    if (nx < -1.15f || nx > 1.15f || ny < -1.15f || ny > 1.15f) return false;
-    outNx = nx * 0.5f + 0.5f;
-    outNy = 0.5f - ny * 0.5f;
-    return true;
-}
-
 // Persistent runtime tracking
 struct HiddenModelRec { Vec3 pos; uint64_t hash; };
 struct OrbitalTarget  { Entity ent; float timer = 0.0f; bool slammed = false; };
 
-static std::vector<Ped>            g_bodyguards;
 static std::vector<Entity>         g_attachedEnts;
 static std::vector<HiddenModelRec> g_hiddenModels;
 static std::vector<OrbitalTarget>  g_orbitalTargets;
@@ -395,9 +158,6 @@ static int      g_pendingFacialTries = 0;
 static uint32_t g_activeFacialDict = 0;
 
 static bool     g_prevFocusFx = false;
-static int      g_prevTimecycleIdx = 0;
-static float    g_prevFilterStrength = 1.0f;
-static int      g_prevOfficialFilterIdx = 0;
 static int      g_prevFpsPresetIdx = 0;
 static int      g_prevFactionIdx = 0;
 static bool     g_prevUnlockIntSprint = false;
@@ -442,7 +202,6 @@ static float    g_prevWorldTimeScale = 1.0f;
 static int      g_prevWorldGravity = 0;
 static bool     g_prevCityBlackout = false;
 static bool     g_prevPublicEnemy = false;
-static bool     g_prevVehZeroG = false;
 static bool     g_prevVehInvinc = false;
 
 // Instant-apply Body & Relationship trackers + Panic / Conflict sync flags
@@ -460,165 +219,9 @@ static bool     g_syncConflictResolve = false;
 static bool     g_prevPanicHotkey = false;
 static int      g_bodyRelLockTick = 0;
 static int      g_mobileRadioWatchdog = 0;
-static bool     g_vehDriveAirActive = false;
-static float    g_vehDriveAirZ = 0.0f;
-static float    g_chaosTimer = 0.0f;
-static int      g_zombieTick = 0;
 static int      g_shootVehCooldown = 0;
-static char     g_chaosEventCache[64] = "Idle";
-static char     g_chopshopStatusCache[80] = "Enter a vehicle & click Scan Parts";
-static uint64_t g_chopshopLastVehModel = 0;
-static std::vector<uint32_t> g_chopshopCompatHashes;
-static std::vector<int>      g_chopshopPresetIndices;
 
-// ---- Real GTA VI Zombie Minigame Dissection (TV Arena Hashes & Coords) ----
-static constexpr uint64_t kZombieWalkerKey64 = 0xCF33E8150110E5C8ULL;
-static constexpr uint64_t kZombieBruteKey64  = 0xFBC06C02C6060292ULL;
-static constexpr uint64_t kZombieHeroKey64   = 0x682F75490EDA43FBULL;
-static constexpr uint64_t kZombieArenaImap64 = 0xC2E80F6D4F63D7D0ULL; // Captured live via IMAP_START at (2069.8,-6574.5,152.5)!
-static constexpr uint32_t kZombieHunterGun   = 0x5875B5DCu; // [Pistol] Klose K17
-static int  g_arenaStreamFreezeTicks = 0;
-static Vec3 g_arenaStreamPos{ 2068.80f, -6589.80f, 151.60f, 0.0f };
-
-struct TrackedZombie {
-    Ped   ped{};
-    bool  isBrute = false;
-    bool  countedDead = false;
-    float deadTimer = 0.0f;
-    bool  setupDone = false;
-    int   setupDelayTicks = 8;
-};
-static std::vector<TrackedZombie> g_spawnedZombies;
-static int   g_zombiesKilled = 0;
-static int   g_zombiePending = 0;
-static int   g_tvZombieModelFails = 0;
-static bool  g_zombieUseFallbackPeds = false;
-static float g_zombieHordeTimer = 0.0f;
-static int   g_zombieManageTick = 0;
-static bool  g_prevZombieAtmo = false;
-static bool  g_prevZombieHordeAuto = false;
-static char  g_zombieStatusCache[64] = "0 alive | 0 killed";
-
-static void applyZombieBehavior(Ped p, Ped player, const ShadesState& s, bool isBrute, bool initialSetup) {
-    if (!p.valid() || !N::ENTITY::DOES_ENTITY_EXIST(p) || !N::ENTITY::IS_ENTITY_A_PED(p) || N::ENTITY::IS_ENTITY_DEAD(p)) return;
-    // Verified real GTA VI zombie relationship group (0x00F2BFE2) + hostility toward player group (0x6F0783F5)
-    static bool s_zombieRelConfigured = false;
-    if (!s_zombieRelConfigured) {
-        s_zombieRelConfigured = true;
-        N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(5, shades::engine::rage::hashes::kRelGroupZombie, shades::engine::rage::hashes::kRelGroupPlayer);
-        N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(5, shades::engine::rage::hashes::kRelGroupPlayer, shades::engine::rage::hashes::kRelGroupZombie);
-    }
-    N::PED::SET_PED_RELATIONSHIP_GROUP_HASH(p, shades::engine::rage::hashes::kRelGroupZombie);
-    N::PED::SET_PED_COMBAT_ATTRIBUTES(p, 46, true); // Always fight
-    N::PED::SET_PED_COMBAT_ATTRIBUTES(p, 5, true);  // Can fight unarmed
-    N::PED::SET_PED_COMBAT_MOVEMENT(p, 3);          // Suicidal melee rush
-    N::WEAPON::REMOVE_ALL_PED_AMMO(p);
-    N::WEAPON::SET_CURRENT_PED_WEAPON(p, 0x5595784Fu, true, 0, false, true, 0); // Unarmed fists/claws
-    N::PED::FAKE_SET_PED_LOCO_INJURED(p, s.zombieShamblers, 1.0f);
-    float spd = isBrute ? std::max(0.75f, s.zombieSpeedMult * 0.88f) : s.zombieSpeedMult;
-    N::PED::SET_PED_MOVE_RATE_OVERRIDE(p, std::clamp(spd, 0.55f, 1.80f));
-    if (initialSetup) {
-        int curMaxHp = N::ENTITY::GET_ENTITY_MAX_HEALTH(p);
-        if (curMaxHp > 0 && !N::ENTITY::IS_ENTITY_DEAD(p)) {
-            int hp = isBrute ? (int)(s.zombieHealth * 1.6f) : s.zombieHealth;
-            hp = std::clamp(hp, 100, 1200);
-            N::PED::SET_PED_MAX_HEALTH(p, hp);
-            N::ENTITY::SET_ENTITY_HEALTH(p, hp);
-        }
-    }
-    if (initialSetup || !N::PED::IS_PED_IN_COMBAT(p, player)) {
-        N::PED::CLEAR_PED_TASKS(p, false);
-        N::PED::TASK_COMBAT_PED(p, player);
-    }
-}
-
-static void onRealZombieSpawned(int tag, Entity ent, bool ok, uint32_t, const std::string&) {
-    if (g_zombiePending > 0) --g_zombiePending;
-    const bool isFallbackTag = (tag >= 10);
-    const bool isBrute = (tag == 2 || tag == 12);
-    if (!ok || !ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(ent) || !N::ENTITY::IS_ENTITY_A_PED(ent)) {
-        g_zombieHordeTimer = -3.5f; // Auto-backoff 3.5s on spawn failure so Zombie Horde NEVER hammers CPedPopulation!
-        if (!isFallbackTag) {
-            ++g_tvZombieModelFails;
-            if (g_tvZombieModelFails >= 2 && !g_zombieUseFallbackPeds) {
-                g_zombieUseFallbackPeds = true;
-                shviLog("[ShadesMenu] Zombies: TV zombie ped stream unavailable here -> switching to live open-world Infected Horde peds!");
-                pushToast("TV zombie model locked by engine -> using Infected Horde peds!");
-            }
-        }
-        return;
-    }
-    if (!isFallbackTag) g_tvZombieModelFails = 0;
-    Ped p(ent);
-    // Defer initial health/AI setup by 8 ticks so GTA VI's ped factory finishes initializing CPedHealth & intelligence!
-    g_spawnedZombies.push_back(TrackedZombie{ p, isBrute, false, 0.0f, false, 8 });
-}
-
-static bool queueRealZombieAt(bool isBrute, Vec3 pos, float headingDeg) {
-    float gz = pos.z + 0.15f;
-    float testZ = pos.z;
-    // Probe from +4m (never +25m which hits arena ceilings!) and reject ocean/void snaps >6m away from player Z!
-    if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 4.0f, 0.0f }, 0, &testZ) != 0) {
-        if (std::fabs(testZ - pos.z) <= 6.0f) {
-            gz = testZ + 0.15f;
-        }
-    }
-    Vec3 spawnPos{ pos.x, pos.y, gz, 0.0f };
-
-    if (!g_zombieUseFallbackPeds) {
-        static int s_tvZombieRot = 0;
-        static constexpr uint64_t kTvWalkers[2] = {
-            shades::engine::rage::hashes::kZombiePedMale1,   // ag_beuz_m_00
-            shades::engine::rage::hashes::kZombiePedFemale1  // ag_beuz_f_00
-        };
-        uint64_t key64 = isBrute
-            ? shades::engine::rage::hashes::kZombiePedMale2  // ag_beuz_m_01 (Brute / #2)
-            : kTvWalkers[(s_tvZombieRot++) & 1];
-        const char* lbl = isBrute ? "Arcade Zombie #2 (ag_beuz_m_01)" : "Arcade Zombie (ag_beuz)";
-        if (spawner::enqueuePedSpawnByKey64(key64, lbl, spawnPos, headingDeg, isBrute ? 2 : 1, &onRealZombieSpawned)) {
-            ++g_zombiePending;
-            return true;
-        }
-        g_zombieUseFallbackPeds = true;
-    }
-
-    // Guaranteed-spawnable open-world infected NPC fallback (homeless/dirty/biker/swamp/tough NPCs from live CPedModelInfo pool!)
-    static int s_fbVariant = 0;
-    static const char* const kWalkerKws[] = { "homeless", "tramp", "dirty", "junkie", "meth", "swamp", "redneck", "crack", "drunk" };
-    static const char* const kBruteKws[]  = { "biker", "muscle", "bodybuild", "prison", "gang", "dirtycops", "bouncer", "heavy" };
-    uint32_t h32 = 0;
-    std::string lbl;
-    bool got = isBrute
-        ? spawner::findModelByKeywords(1, kBruteKws, 8, 1, s_fbVariant++, h32, lbl)
-        : spawner::findModelByKeywords(1, kWalkerKws, 9, 1, s_fbVariant++, h32, lbl);
-    if (got && spawner::enqueueSceneSpawn(1, h32, spawnPos, headingDeg, isBrute ? 12 : 11, &onRealZombieSpawned)) {
-        ++g_zombiePending;
-        return true;
-    }
-    return false;
-}
-
-static void clearAllSpawnedZombies() {
-    spawner::cancelQueuedByCallback(&onRealZombieSpawned);
-    for (auto& z : g_spawnedZombies) {
-        if (z.ped.valid() && N::ENTITY::DOES_ENTITY_EXIST(z.ped)) {
-            N::ENTITY::SET_ENTITY_VISIBLE(z.ped, false);
-            N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(z.ped, false, false);
-            N::ENTITY::FREEZE_ENTITY_POSITION(z.ped, true);
-            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(z.ped, Vec3{ 0.0f, 0.0f, -500.0f, 0.0f });
-        }
-    }
-    g_spawnedZombies.clear();
-    g_zombiesKilled = 0;
-    g_zombiePending = 0;
-    g_tvZombieModelFails = 0;
-    g_zombieUseFallbackPeds = false;
-    std::snprintf(g_zombieStatusCache, sizeof(g_zombieStatusCache), "0 alive | 0 killed");
-}
-
-} // anonymous namespace (temporarily closed for exported Phase 8 symbols)
-std::vector<std::string> g_chopshopCompatLabels = { "(Scan current vehicle first)" };
-std::vector<std::string> g_chopshopPresetLabels = { "(Scan current vehicle first)" };
+} // anonymous namespace (temporarily closed for exported weapon helper)
 
 bool giveIndividualWeaponToPed(Ped ped, int weaponIdx, bool isPlayer) {
     if (!ped.valid() || !N::ENTITY::DOES_ENTITY_EXIST(ped)) return false;
@@ -695,77 +298,6 @@ bool giveIndividualWeaponToPed(Ped ped, int weaponIdx, bool isPlayer) {
 }
 namespace { // reopen anonymous namespace
 
-static std::unordered_map<uint64_t, std::vector<int>> g_chopshopCompatIdxCache;
-
-static void scanVehicleForChopshop(Vehicle veh) {
-    if (!veh.valid() || !N::ENTITY::DOES_ENTITY_EXIST(veh)) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        features::g_chopshopCompatLabels = { "(Not in a vehicle)" };
-        features::g_chopshopPresetLabels = { "(Not in a vehicle)" };
-        g_chopshopCompatHashes.clear();
-        g_chopshopPresetIndices.clear();
-        std::snprintf(g_chopshopStatusCache, sizeof(g_chopshopStatusCache), "Enter a vehicle to customize");
-        return;
-    }
-    uint64_t vModel = N::ENTITY::GET_ENTITY_MODEL(veh);
-    g_chopshopLastVehModel = vModel;
-
-    std::vector<std::string> cLabels;
-    std::vector<uint32_t>    cHashes;
-    constexpr int rn = (int)(sizeof(data::kVehicleRecipes) / sizeof(data::kVehicleRecipes[0]));
-    auto cachedIt = g_chopshopCompatIdxCache.find(vModel);
-    if (cachedIt == g_chopshopCompatIdxCache.end()) {
-        std::vector<int> compatIndices;
-        for (int i = 0; i < rn; ++i) {
-            if (N::VEHICLE::IS_RECIPE_AVAILABLE_FOR_VEHICLE(veh, data::kVehicleRecipes[i].hash)) {
-                compatIndices.push_back(i);
-            }
-        }
-        cachedIt = g_chopshopCompatIdxCache.emplace(vModel, std::move(compatIndices)).first;
-    }
-    for (int idx : cachedIt->second) {
-        bool fitted = N::VEHICLE::IS_VEHICLE_RECIPE_SET(veh, data::kVehicleRecipes[idx].hash);
-        cLabels.push_back(fitted ? (std::string("[ON] ") + data::kVehicleRecipes[idx].label)
-                                 : std::string(data::kVehicleRecipes[idx].label));
-        cHashes.push_back(data::kVehicleRecipes[idx].hash);
-    }
-    // Always append all remaining recipes under [TRY] so user can force-try any accessory/tint/neon/boost
-    for (int i = 0; i < rn; ++i) {
-        if (std::find(cHashes.begin(), cHashes.end(), data::kVehicleRecipes[i].hash) == cHashes.end()) {
-            cLabels.push_back(std::string("[TRY] ") + data::kVehicleRecipes[i].label);
-            cHashes.push_back(data::kVehicleRecipes[i].hash);
-        }
-    }
-
-    std::vector<std::string> pLabels;
-    std::vector<int>         pIdx;
-    constexpr int pn = (int)(sizeof(data::kVehicleLookPresets) / sizeof(data::kVehicleLookPresets[0]));
-    int exactMatches = 0;
-    for (int i = 0; i < pn; ++i) {
-        if (data::kVehicleLookPresets[i].modelHash == vModel) {
-            pLabels.push_back(std::string("[MATCH] ") + data::kVehicleLookPresets[i].label);
-            pIdx.push_back(i);
-            ++exactMatches;
-        }
-    }
-    for (int i = 0; i < pn; ++i) {
-        if (data::kVehicleLookPresets[i].modelHash != vModel) {
-            pLabels.push_back(data::kVehicleLookPresets[i].label);
-            pIdx.push_back(i);
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        features::g_chopshopCompatLabels = std::move(cLabels);
-        features::g_chopshopPresetLabels = std::move(pLabels);
-        g_chopshopCompatHashes = std::move(cHashes);
-        g_chopshopPresetIndices = std::move(pIdx);
-    }
-    std::snprintf(g_chopshopStatusCache, sizeof(g_chopshopStatusCache),
-        "%d recipes | %d model-matched builds", rn, exactMatches);
-}
-
 static bool isProtagonistPed(Ped ped) {
     if (!ped.valid() || !N::ENTITY::DOES_ENTITY_EXIST(ped)) return false;
     uint64_t m = N::ENTITY::GET_ENTITY_MODEL(ped);
@@ -774,7 +306,6 @@ static bool isProtagonistPed(Ped ped) {
 
 static void applyBodyAndRelationshipNow(Ped player, const ShadesState& s, bool applyBody, bool applyRel, bool logOnce = false) {
     if (!player.valid() || !N::ENTITY::DOES_ENTITY_EXIST(player)) return;
-    if (arthur::isMorphedAsHorse()) return;
     const bool isProtag = isProtagonistPed(player);
     shades::engine::ScriptCtxGuard ctx;
     if (!ctx.active()) return;
@@ -848,7 +379,6 @@ static void refreshBodyStatsReadout(Ped player) {
 }
 static bool     g_prevVehInvisible = false;
 static bool     g_prevVehGhost = false;
-static bool     g_prevVehDrift = false;
 static bool     g_prevVehBurnout = false;
 static bool     g_prevVehHandbrake = false;
 static bool     g_prevVehBrakeLock = false;
@@ -868,7 +398,7 @@ static int      g_prevClockSpeedIdx = 2;
 static bool     g_prevLockWeather = false;
 static bool     g_prevMobileRadio = false;
 static bool     g_prevInVehForRadio = false;
-static int      g_prevRadioStationIdx = -1;
+static int      g_prevMetaRadioIdx = -1;
 static int      g_specialGunCooldown = 0;
 static bool     g_superJumpApplied = false;
 static int      g_superJumpGroundTicks = 0;
@@ -883,8 +413,6 @@ static float    g_superRunRate = 1.0f;
 static bool     g_prevSuperRunMoveRate = false;
 static int      g_meleeBlastCooldown = 0;
 static int      g_meleeWindowTicks = 0;
-static int      g_fireRateTick = 0;
-static bool     g_prevFireRateMoveRate = false;
 // Deferred audio spam & loadout verification queues
 static int      g_pendingSpeechTicks = -1;
 static int      g_pendingSpeechIdx = 0;
@@ -906,12 +434,13 @@ static bool     g_prevHideInfoCards = false;
 static bool     g_prevMovieSubtitles = true;
 static int      g_prevMaxWantedCap = -1;
 static int      g_prevWantedLevel = 0;
-static int      g_slowHudTick = 100;
-static HudSnapshot g_slowHudCache{};
 
 static inline Hash selectedRadioHash(const ShadesState& s) {
-    constexpr int n = (int)(sizeof(data::kRadioPresets) / sizeof(data::kRadioPresets[0]));
-    return data::kRadioPresets[std::clamp(s.radioStationIdx, 0, n - 1)].hash;
+    if (shades::sdata::isWorldReady() && !shades::sdata::radioStations().empty()) {
+        int idx = std::clamp(s.metaRadioIdx, 0, (int)shades::sdata::radioStations().size() - 1);
+        return shades::sdata::radioStations()[idx].hash;
+    }
+    return data::kRadioPresets[0].hash;
 }
 
 static inline Hash resolveActiveStationHash(const ShadesState& s) {
@@ -1106,15 +635,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             } else pushToast("No dropped hat found");
         } break;
         case ActionId::DropAmbientProp: N::PED::DROP_AMBIENT_PROP(player); pushToast("Dropped held ambient prop"); break;
-        case ActionId::ApplyRelationshipLevel:
-        case ActionId::ApplyRelationshipScore:
-            applyBodyAndRelationshipNow(player, s, false, true);
-            g_bodySaveDebounce = 0.05f;
-            pushToast("Relationship updated & saved (Lv " + std::to_string(s.relLevelSave) + " / " + std::to_string(s.relScoreSave) + "%)");
-            break;
-        case ActionId::ApplyBodyMuscle:
-        case ActionId::ApplyBodyWeight:
-        case ActionId::ApplyStrengthStat:
         case ActionId::BodyForceApplySave:
             applyBodyAndRelationshipNow(player, s, true, true);
             refreshBodyStatsReadout(player);
@@ -1183,14 +703,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 g_pendingEmoteTries = 0;
                 pushToast(std::string("Streaming emote: ") + em.label);
             }
-        } break;
-        case ActionId::StopCurrentEmote: {
-            shades::engine::ScriptCtxGuard ctx;
-            if (g_activeEmoteDict && g_activeEmoteClip) N::PED::STOP_ANIM_TASK(player, g_activeEmoteDict, g_activeEmoteClip, 0.25f);
-            else N::PED::CLEAR_PED_TASKS(player, false);
-            if (g_activeEmoteDict) { N::STREAMING::REMOVE_ANIM_DICT(g_activeEmoteDict); g_activeEmoteDict = 0; g_activeEmoteClip = 0; }
-            g_pendingEmoteDict = 0;
-            pushToast("Stopped emote");
         } break;
         case ActionId::ApplyFacialExpression: {
             constexpr int n = (int)(sizeof(data::kFacialPresets) / sizeof(data::kFacialPresets[0]));
@@ -1281,85 +793,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 pushToast("Partner tactical order issued");
             } else pushToast("Secondary partner not spawned");
         } break;
-        case ActionId::RecruitNearestNpc:
-        case ActionId::RecruitAimedNpc: {
-            Ped target{};
-            if (act == ActionId::RecruitAimedNpc) {
-                Entity aimed{};
-                if (N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && N::ENTITY::IS_ENTITY_A_PED(aimed)) target = aimed;
-            } else {
-                float bestD = 45.0f;
-                for (int i = 0; i < pedN; ++i) {
-                    Ped p(g_pedBuf[i]);
-                    if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p) || N::PED::GET_IS_ANIMAL(p)) continue;
-                    if (std::find(g_bodyguards.begin(), g_bodyguards.end(), p) != g_bodyguards.end()) continue;
-                    float d = vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(p, true), pPos));
-                    if (d < bestD) { bestD = d; target = p; }
-                }
-            }
-            if (target.valid()) {
-                shades::engine::ScriptCtxGuard ctx;
-                Guid grp = N::PED::GET_PED_GROUP_INDEX(player);
-                if (grp.valid()) N::PED::SET_PED_AS_GROUP_MEMBER(target, grp);
-                if (ctx.active()) {
-                    N::PED::SET_PED_COMBAT_ABILITY(target, 2);
-                    N::PED::SET_PED_ACCURACY(target, 85);
-                    constexpr int kn = (int)(sizeof(data::kLoadoutKits) / sizeof(data::kLoadoutKits[0]));
-                    N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(target, data::kLoadoutKits[std::clamp(s.bodyguardWeaponKitIdx, 0, kn - 1)].hash);
-                }
-                g_bodyguards.push_back(target);
-                pushToast("Recruited & armed bodyguard (" + std::to_string(g_bodyguards.size()) + " active)");
-            } else pushToast("No valid NPC found to recruit");
-        } break;
-        case ActionId::EquipSquadLoadout: {
-            constexpr int kn = (int)(sizeof(data::kLoadoutKits) / sizeof(data::kLoadoutKits[0]));
-            const auto& kit = data::kLoadoutKits[std::clamp(s.bodyguardWeaponKitIdx, 0, kn - 1)];
-            int cnt = 0;
-            for (Ped bg : g_bodyguards) {
-                if (N::ENTITY::DOES_ENTITY_EXIST(bg)) { N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(bg, kit.hash); ++cnt; }
-            }
-            pushToast("Equipped " + std::string(kit.label) + " on " + std::to_string(cnt) + " bodyguards");
-        } break;
-        case ActionId::SummonBodyguards: {
-            int cnt = 0;
-            for (size_t i = 0; i < g_bodyguards.size(); ++i) {
-                Ped bg = g_bodyguards[i];
-                if (!N::ENTITY::DOES_ENTITY_EXIST(bg)) continue;
-                float a = (float)i * (6.2831853f / std::max<size_t>(1, g_bodyguards.size()));
-                Vec3 dst{ pPos.x + std::cos(a) * 3.0f, pPos.y + std::sin(a) * 3.0f, pPos.z, 0.0f };
-                N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(bg, dst, true, false, false, 0);
-                ++cnt;
-            }
-            pushToast("Summoned " + std::to_string(cnt) + " bodyguards");
-        } break;
-        case ActionId::SquadAttackAimed: {
-            Entity aimed{};
-            if (N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
-                int cnt = 0;
-                for (Ped bg : g_bodyguards) if (N::ENTITY::DOES_ENTITY_EXIST(bg)) { N::PED::TASK_COMBAT_PED(bg, aimed); ++cnt; }
-                pushToast(std::to_string(cnt) + " bodyguards engaging target");
-            } else pushToast("Aim at a target NPC first");
-        } break;
-        case ActionId::SquadHoldPos:
-            for (Ped bg : g_bodyguards) if (N::ENTITY::DOES_ENTITY_EXIST(bg)) N::PED::TASK_GUARD_CURRENT_POSITION(bg, 15.0f, 15.0f, true);
-            pushToast("Bodyguards holding position");
-            break;
-        case ActionId::SquadStandDown:
-            for (Ped bg : g_bodyguards) if (N::ENTITY::DOES_ENTITY_EXIST(bg)) N::PED::CLEAR_PED_TASKS(bg, false);
-            pushToast("Bodyguards standing down");
-            break;
-        case ActionId::WarpSquadIntoVeh:
-            if (inVeh) {
-                int cnt = 0;
-                for (Ped bg : g_bodyguards) if (N::ENTITY::DOES_ENTITY_EXIST(bg)) { N::PED::TASK_WARP_PED_INTO_VEHICLE(bg, veh, -2); ++cnt; }
-                pushToast("Seated " + std::to_string(cnt) + " bodyguards in vehicle");
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::DismissBodyguards:
-            for (Ped bg : g_bodyguards) if (N::ENTITY::DOES_ENTITY_EXIST(bg)) { N::PED::REMOVE_PED_FROM_GROUP(bg); N::ENTITY::SET_ENTITY_INVINCIBLE(bg, false); }
-            g_bodyguards.clear();
-            pushToast("All bodyguards dismissed");
-            break;
 
         // ---- Teleport ----
         case ActionId::TpWaypoint:
@@ -1427,24 +860,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 pushToast("Returned to Slot " + std::to_string(idx + 1));
             } else pushToast("Save a position in this slot first");
         } break;
-        case ActionId::TpSafehouse: {
-            constexpr int n = (int)(sizeof(data::kSafehouses) / sizeof(data::kSafehouses[0]));
-            const auto& sp = data::kSafehouses[std::clamp(s.safehouseIdx, 0, n - 1)];
-            safeTeleportEntity(moveEnt, { sp.x, sp.y, sp.z, 0 }, false);
-            pushToast(std::string("Warped: ") + sp.label);
-        } break;
-        case ActionId::TpLeonidaLoc: {
-            constexpr int n = (int)(sizeof(data::kLeonidaLocations) / sizeof(data::kLeonidaLocations[0]));
-            const auto& sp = data::kLeonidaLocations[std::clamp(s.leonidaLocIdx, 0, n - 1)];
-            safeTeleportEntity(moveEnt, { sp.x, sp.y, sp.z, 0 }, false);
-            pushToast(std::string("Warped: ") + sp.label);
-        } break;
-        case ActionId::TpVenue: {
-            constexpr int n = (int)(sizeof(data::kVenues) / sizeof(data::kVenues[0]));
-            const auto& sp = data::kVenues[std::clamp(s.venueIdx, 0, n - 1)];
-            safeTeleportEntity(moveEnt, { sp.x, sp.y, sp.z, 0 }, false);
-            pushToast(std::string("Warped: ") + sp.label);
-        } break;
         case ActionId::TpKeypad: {
             constexpr int n = (int)(sizeof(data::kKeypads) / sizeof(data::kKeypads[0]));
             const auto& sp = data::kKeypads[std::clamp(s.keypadIdx, 0, n - 1)];
@@ -1465,12 +880,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             N::MAP::RESET_MINIMAP_FOW();
             pushToast("Map fog-of-war restored");
             break;
-        case ActionId::SetGpsToLoc: {
-            constexpr int n = (int)(sizeof(data::kLeonidaLocations) / sizeof(data::kLeonidaLocations[0]));
-            const auto& sp = data::kLeonidaLocations[std::clamp(s.leonidaLocIdx, 0, n - 1)];
-            N::MAP::_SET_NEW_WAYPOINT(sp.x, sp.y, sp.z, 0);
-            pushToast(std::string("GPS route set: ") + sp.label);
-        } break;
         case ActionId::ClearGpsWaypoint: N::MAP::SET_WAYPOINT_OFF(); pushToast("GPS waypoint cleared"); break;
         case ActionId::SnapNearestCurb: {
             float out4[4]{};
@@ -1478,12 +887,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 safeTeleportEntity(moveEnt, { out4[0], out4[1], out4[2] + 0.5f, 0 }, false);
                 pushToast("Snapped to nearest roadside curb");
             } else pushToast("No nearby road curb found");
-        } break;
-        case ActionId::FocusPauseMap: {
-            constexpr int n = (int)(sizeof(data::kLeonidaLocations) / sizeof(data::kLeonidaLocations[0]));
-            const auto& sp = data::kLeonidaLocations[std::clamp(s.leonidaLocIdx, 0, n - 1)];
-            N::MAP::_SET_PAUSEMAP_COORDS_WITH_RADIUS({ sp.x, sp.y, sp.z, 0 }, 300.0f, false);
-            pushToast(std::string("Map focused: ") + sp.label);
         } break;
         case ActionId::ResetPauseMapFocus: N::MAP::_CLEAR_PAUSEMAP_COORDS(); pushToast("Pause map focus reset"); break;
 
@@ -1528,7 +931,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             g_pendingLoadoutTicks = 5;
             pushToast(std::string("Equipped kit + full ammo: ") + kit.label);
         } break;
-        case ActionId::RefillClip:
         case ActionId::RefillActiveAmmo: {
             void* lp = shades::engine::rage::getLocalPlayerPed();
             if (lp) shades::engine::rage::wepRefillClipInstant(lp);
@@ -1541,23 +943,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             N::WEAPON::REFILL_AMMO_IN_CURRENT_PED_WEAPON(player);
             pushToast("Refilled all 33 ammo & throwable types");
             break;
-        case ActionId::EquipOwnedAttachment:
-        case ActionId::DetachOwnedAttachment: {
-            constexpr int n = (int)(sizeof(data::kWeaponAttachments) / sizeof(data::kWeaponAttachments[0]));
-            const auto& att = data::kWeaponAttachments[std::clamp(s.attachmentIdx, 0, n - 1)];
-            bool equip = (act == ActionId::EquipOwnedAttachment);
-            if (!equip && !att.optional) { pushToast("Selected attachment is a required slot"); break; }
-            int invId = N::INVENTORY::GET_INVENTORY_ID_FROM_PED(player);
-            if (!N::INVENTORY::IS_INVENTORY_ID_VALID(invId)) { pushToast("Player inventory unavailable"); break; }
-            uint32_t containerGuid[4]{ 0, 0, 0, 0 };
-            uint32_t outGuid[4]{ 0, 0, 0, 0 };
-            if (N::INVENTORY::GET_GUID_FROM_ITEMID(invId, containerGuid, att.itemHash, att.slotHash, outGuid)) {
-                N::INVENTORY::EQUIP_ITEM_WITH_GUID(invId, outGuid, equip);
-                pushToast(std::string(equip ? "Equipped: " : "Detached: ") + att.label);
-            } else {
-                pushToast(std::string("Attachment not owned in save: ") + att.label);
-            }
-        } break;
         case ActionId::DropHeldWeapon:
             N::WEAPON::MAKE_PED_DROP_WEAPON(player); pushToast("Dropped held weapon");
             break;
@@ -1633,14 +1018,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 constexpr int n = (int)(sizeof(data::kVehicleRecipes) / sizeof(data::kVehicleRecipes[0]));
                 N::VEHICLE::ADD_VEHICLE_RECIPE(veh, data::kVehicleRecipes[n - 1].hash);
                 pushToast("Blackout window tint applied");
-            } else pushToast("Not in a vehicle");
-            break;
-        case ActionId::ApplySelectedVehMod:
-            if (inVeh) {
-                constexpr int n = (int)(sizeof(data::kVehicleRecipes) / sizeof(data::kVehicleRecipes[0]));
-                const auto& rec = data::kVehicleRecipes[std::clamp(s.vehRecipeModIdx, 0, n - 1)];
-                N::VEHICLE::ADD_VEHICLE_RECIPE(veh, rec.hash);
-                pushToast(std::string("Applied mod: ") + rec.label);
             } else pushToast("Not in a vehicle");
             break;
         case ActionId::CycleOfficialLookPreset:
@@ -1751,9 +1128,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::MoveIntoSelectedSeat:
             if (inVeh) { N::PED::SET_PED_INTO_VEHICLE(player, veh, s.targetSeatIdx - 1); pushToast("Moved to selected seat"); }
             break;
-        case ActionId::ApplyVehExtra:
-            if (inVeh) { N::VEHICLE::SET_VEHICLE_EXTRA(veh, s.vehExtraId, s.vehExtraDisable); pushToast("Vehicle Extra toggled"); }
-            break;
         case ActionId::OpenAllDoors: if (inVeh) { for (int i = 0; i < 8; ++i) N::VEHICLE::SET_VEHICLE_DOOR_OPEN(veh, i, false, false); pushToast("Opened all doors"); } break;
         case ActionId::CloseAllDoors: if (inVeh) { N::VEHICLE::SET_VEHICLE_DOORS_SHUT(veh, false); pushToast("Closed all doors"); } break;
         case ActionId::PopAllDoorsOff: if (inVeh) { for (int i = 0; i < 8; ++i) N::VEHICLE::SET_VEHICLE_DOOR_BROKEN(veh, i, false); pushToast("Popped all doors off"); } break;
@@ -1834,12 +1208,12 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         // ---- World & Chaos Subfolder Actions ----
         case ActionId::CalmWorldPanic:
             s.tornadoVortex = s.repelForceField = s.vehicleMagnet = s.pedGravityOrbit = false;
-            s.meteorShower = s.npcRiotMode = s.worldZeroGFloat = s.freezeNearbyWorld = s.v2FreezeWorld = false;
+            s.meteorShower = s.npcRiotMode = s.worldZeroGFloat = s.freezeNearbyWorld = false;
             s.drunkCityAura = s.allPedsFlee = s.zeusStormAura = s.expTimeFreezeBubble = s.expDominoTraffic = false;
             s.zombieApocalypse = s.zombieHordeAuto = s.zombieAtmosphere = s.chaosModeEnabled = false;
             s.npcDanceParty = s.pacifyHandsUpAura = s.piedPiperCrowd = s.stareDownAura = s.gangWars = false;
             s.trafficChaosIdx = 0; s.worldTimeScale = 1.0f; s.worldGravityIdx = 0;
-            clearAllSpawnedZombies();
+            zombie_chaos::clearAllSpawnedZombies();
             g_syncChaosReset = true;
             N::WORLD::SET_TIME_SCALE(1.0f); N::WORLD::SET_GRAVITY_LEVEL(0);
             N::WORLD::STOP_FIRE_IN_RANGE(pPos, 120.0f);
@@ -2108,7 +1482,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 pushToast("Triggered slow-mo kill cam");
             } else pushToast("Aim at an NPC first");
         } break;
-        case ActionId::ClearLoadingSpinner: N::GRAPHICS::BUSYSPINNER_OFF(); pushToast("Cleared loading spinner"); break;
         case ActionId::UnlockMinimapRot: N::MAP::UNLOCK_MINIMAP_ANGLE(); pushToast("Minimap angle unlocked"); break;
         case ActionId::RefillPedPop: N::WORLD::INSTANTLY_FILL_PED_POPULATION(); pushToast("Pedestrian population refilled"); break;
         case ActionId::RefillTrafficPop: N::WORLD::INSTANTLY_FILL_VEHICLE_POPULATION(); pushToast("Vehicle traffic refilled"); break;
@@ -2133,29 +1506,11 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             N::CLOCK::SET_CLOCK_DATE(kD[i], kMo[i], 2026);
             pushToast("Calendar season applied");
         } break;
-        case ActionId::ApplyWeatherInstant:
-        case ActionId::ApplyWeatherBlend10s:
-        case ActionId::CycleNextWeather: {
-            constexpr int n = (int)(sizeof(data::kWeatherPresets) / sizeof(data::kWeatherPresets[0]));
-            if (act == ActionId::CycleNextWeather) s.weatherPresetIdx = (s.weatherPresetIdx + 1) % n;
-            const auto& wp = data::kWeatherPresets[std::clamp(s.weatherPresetIdx, 0, n - 1)];
-            Hash h = joaat(wp.internalName);
-            bool instant = (act != ActionId::ApplyWeatherBlend10s);
-            N::WEATHER::SET_WEATHER_TYPE(h, instant, true, instant ? 0.0f : 10.0f);
-            pushToast(std::string("Weather: ") + wp.label);
-        } break;
-        case ActionId::RollRandomWeather: N::WEATHER::SET_RANDOM_WEATHER_TYPE(true); pushToast("Rolled random Leonida weather"); break;
         case ActionId::ClearWeatherOverride: N::WEATHER::CLEAR_OVERRIDE_WEATHER(); N::WEATHER::CLEAR_WEATHER_TYPE_PERSIST(); pushToast("Weather override cleared"); break;
         case ActionId::DryRoadsNow: N::WEATHER::DRY_ROADS_AND_PUDDLES_NOW(); pushToast("Roads & puddles dried"); break;
         case ActionId::ForceLightningFlash: N::WEATHER::FORCE_LIGHTNING_FLASH(); pushToast("Lightning flash!"); break;
 
         // ---- Radio & Audio ----
-        case ActionId::TuneSelectedStation: {
-            constexpr int n = (int)(sizeof(data::kRadioPresets) / sizeof(data::kRadioPresets[0]));
-            const auto& rp = data::kRadioPresets[std::clamp(s.radioStationIdx, 0, n - 1)];
-            tuneRadioFully(s, player, veh, inVeh, rp.hash);
-            pushToast(std::string("Tuned: ") + rp.label + (inVeh ? " (Vehicle)" : " (Mobile Radio ON)"));
-        } break;
         case ActionId::SkipNextTrack: {
             N::AUDIO::SET_RADIO_ON(true);
             N::AUDIO::SKIP_RADIO_FORWARD();
@@ -2212,7 +1567,14 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 }
             }
             for (const auto& rp : data::kRadioPresets) N::AUDIO::UNLOCK_RADIO_STATION(rp.hash);
-            pushToast("Unlocked all Leonida radio stations (" + std::to_string(std::max(liveCount, 26)) + ")");
+            int extCount = 0;
+            if (shades::sdata::isWorldReady()) {
+                for (const auto& r : shades::sdata::radioStations()) {
+                    N::AUDIO::UNLOCK_RADIO_STATION(r.hash);
+                    ++extCount;
+                }
+            }
+            pushToast("Unlocked all Leonida radio stations (" + std::to_string(std::max({ liveCount, extCount, 26 })) + ")");
         } break;
         case ActionId::SilenceNearbyNpcs: {
             int cnt = 0;
@@ -2389,7 +1751,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 Vec3 dst = vAdd(pPos, vScale(fwd, 5.5f));
                 N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(best, dst, false, false, false, 0);
                 N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(best);
-                const char* nm = resolveEntityDisplayName(best, 2, N::ENTITY::GET_ENTITY_MODEL(best));
+                const char* nm = esp_hud::resolveEntityDisplayName(best, 2, N::ENTITY::GET_ENTITY_MODEL(best));
                 pushToast(std::string("Summoned: ") + (nm ? nm : "Vehicle"));
             } else pushToast("No streamed vehicle found");
         } break;
@@ -2403,84 +1765,17 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::SaveSettingsIni: saveConfigIni(); break;
         case ActionId::ResetAllDefaults: resetStateDefaults(); pushToast("Settings reset to defaults"); break;
         case ActionId::ReloadAsiPlugins: shviReloadPlugins(); break;
-        // ---- Phase 8: Minigame Teleports, Individual Weapons, Chopshop Customizer & Traffic Chaos ----
+        // ---- Minigame, PS5 Places & Secrets Teleports ----
         case ActionId::TeleportMinigame: {
             constexpr int n = (int)(sizeof(data::kMinigameLocations) / sizeof(data::kMinigameLocations[0]));
             const auto& sp = data::kMinigameLocations[std::clamp(s.minigameLocIdx, 0, n - 1)];
             if (sp.z > 120.0f) {
-                // Hidden 3D Zombie Arena sky stage: stream its 64-bit IMAP + hold frozen briefly until floor collision loads!
-                xnat::requestImap(kZombieArenaImap64);
-                g_arenaStreamPos = Vec3{ sp.x, sp.y, sp.z + 0.4f, 0.0f };
-                N::WORLD::REQUEST_COLLISION_AT_COORD(g_arenaStreamPos);
-                N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, true);
-                safeTeleportEntity(moveEnt, g_arenaStreamPos, false);
-                g_arenaStreamFreezeTicks = 65;
+                zombie_chaos::startArenaStreamWarp(moveEnt, Vec3{ sp.x, sp.y, sp.z + 0.4f, 0.0f });
                 pushToast(std::string("Streaming 3D Arena IMAP & warping: ") + sp.label);
             } else {
                 safeTeleportEntity(moveEnt, Vec3{ sp.x, sp.y, sp.z, 0.0f }, true);
                 pushToast(std::string("Warped: ") + sp.label);
             }
-        } break;
-        case ActionId::ZombieTeleportArena: {
-            // Captured live 64-bit IMAP 0xC2E80F6D4F63D7D0 + verified arena combat floor center (2068.8, -6589.8, 151.0)!
-            xnat::requestImap(kZombieArenaImap64);
-            g_arenaStreamPos = Vec3{ 2068.80f, -6589.80f, 151.60f, 0.0f };
-            N::WORLD::REQUEST_COLLISION_AT_COORD(g_arenaStreamPos);
-            N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, true);
-            safeTeleportEntity(moveEnt, g_arenaStreamPos, false);
-            g_arenaStreamFreezeTicks = 65;
-            pushToast("Streaming Hidden 3D Zombie Arena (IMAP 0xC2E80F6D4F63D7D0)...");
-        } break;
-        case ActionId::ZombieSpawnWalker: {
-            float dAhead = (pPos.z > 120.0f) ? 5.5f : 8.0f;
-            Vec3 dst = vAdd(pPos, vScale(fwd, dAhead));
-            float hdgDeg = N::ENTITY::GET_ENTITY_HEADING(player) * (180.0f / kPi);
-            if (queueRealZombieAt(false, dst, std::fmod(hdgDeg + 180.0f, 360.0f))) {
-                pushToast("Spawning Zombie (Walker)...");
-            } else {
-                pushToast("Zombie Walker stream unavailable right now");
-            }
-        } break;
-        case ActionId::ZombieSpawnBrute: {
-            float dAhead = (pPos.z > 120.0f) ? 6.0f : 9.0f;
-            Vec3 dst = vAdd(pPos, vScale(fwd, dAhead));
-            float hdgDeg = N::ENTITY::GET_ENTITY_HEADING(player) * (180.0f / kPi);
-            if (queueRealZombieAt(true, dst, std::fmod(hdgDeg + 180.0f, 360.0f))) {
-                pushToast("Spawning Zombie (Brute)...");
-            } else {
-                pushToast("Zombie Brute stream unavailable right now");
-            }
-        } break;
-        case ActionId::ZombieSpawnWave: {
-            int want = std::clamp(s.zombieWaveSize, 2, 16);
-            int queued = 0;
-            const bool onSkyArena = (pPos.z > 120.0f);
-            for (int k = 0; k < want; ++k) {
-                float ang = (k / (float)want) * 6.2831853f + g_simTime * 0.37f;
-                float rad = onSkyArena ? (6.0f + (k % 3) * 2.0f) : (12.0f + (k % 3) * 3.0f);
-                Vec3 dst{ pPos.x + std::cos(ang) * rad, pPos.y + std::sin(ang) * rad, pPos.z, 0.0f };
-                bool isBrute = ((k % 4) == 3);
-                float faceDeg = std::fmod(std::atan2(pPos.x - dst.x, pPos.y - dst.y) * (180.0f / kPi) + 360.0f, 360.0f);
-                if (queueRealZombieAt(isBrute, dst, faceDeg)) ++queued;
-            }
-            pushToast("Queued Zombie Wave (" + std::to_string(queued) + " undead)!");
-        } break;
-        case ActionId::ZombieClearAll: {
-            int prevCnt = (int)g_spawnedZombies.size();
-            clearAllSpawnedZombies();
-            pushToast("Cleared " + std::to_string(prevCnt) + " spawned zombies");
-        } break;
-        case ActionId::ZombieEquipHunterKit: {
-            // Gives the TV Minigame's Klose K17 pistol (0x5875B5DC) + tactical shotgun kit + full ammo
-            {
-                shades::engine::ScriptCtxGuard ctx;
-                N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(player, data::kLoadoutKits[7].hash); // Pistols
-                N::WEAPON::GIVE_WEAPON_COLLECTION_TO_PED(player, data::kLoadoutKits[2].hash); // Cop Shotgun
-                N::WEAPON::SET_PED_AMMO_BY_TYPE(player, 0x63573CFAu, 500, 0x694CF143u);
-                N::WEAPON::SET_CURRENT_PED_WEAPON(player, kZombieHunterGun, true, 0, false, true, 0);
-                N::WEAPON::REFILL_AMMO_IN_CURRENT_PED_WEAPON(player);
-            }
-            pushToast("Equipped Zombie Hunter Kit (Klose K17 + Shotgun)!");
         } break;
         case ActionId::TeleportPs5Place: {
             const auto& sp = data::kPs5AllPlaces[std::clamp(s.ps5PlaceIdx, 0, data::kPs5AllPlacesCount - 1)];
@@ -2491,166 +1786,6 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             const auto& sp = data::kPs5AllSecrets[std::clamp(s.ps5SecretIdx, 0, data::kPs5AllSecretsCount - 1)];
             safeTeleportEntity(moveEnt, Vec3{ sp.x, sp.y, sp.z, 0.0f }, true);
             pushToast(std::string("Secret Warp: ") + sp.label);
-        } break;
-        case ActionId::EquipIndividualWeapon: {
-            constexpr int n = (int)(sizeof(data::kIndividualWeapons) / sizeof(data::kIndividualWeapons[0]));
-            int idx = std::clamp(s.indivWeaponIdx, 0, n - 1);
-            features::giveIndividualWeaponToPed(player, idx, true);
-            pushToast(std::string("Equipped: ") + data::kIndividualWeapons[idx].label);
-        } break;
-        case ActionId::EquipAllIndividualWeapons: {
-            constexpr int n = (int)(sizeof(data::kIndividualWeapons) / sizeof(data::kIndividualWeapons[0]));
-            {
-                shades::engine::ScriptCtxGuard ctx;
-                for (int i = 0; i < n; ++i) {
-                    const auto& w = data::kIndividualWeapons[i];
-                    N::WEAPON::SET_PED_AMMO_BY_TYPE(player, w.weaponHash, 1, 0x694CF143u);
-                    if (w.ammoHash != 0u) N::WEAPON::SET_PED_AMMO_BY_TYPE(player, w.ammoHash, 500, 0x694CF143u);
-                }
-                for (uint32_t ah : data::kAllAmmoTypeHashes) N::WEAPON::SET_PED_AMMO_BY_TYPE(player, ah, 999);
-            }
-            pushToast("Granted ALL 106 GTA VI weapons + full ammo!");
-        } break;
-        case ActionId::ChopshopScanVehicle:
-            if (inVeh) {
-                scanVehicleForChopshop(veh);
-                pushToast(std::string("Chopshop scanned: ") + g_chopshopStatusCache);
-            } else {
-                scanVehicleForChopshop(Vehicle{});
-                pushToast("Enter a vehicle first to customize");
-            }
-            break;
-        case ActionId::ChopshopInstallCompat:
-            if (inVeh) {
-                if (g_chopshopCompatHashes.empty()) scanVehicleForChopshop(veh);
-                if (!g_chopshopCompatHashes.empty()) {
-                    int idx = std::clamp(s.chopshopCompatIdx, 0, (int)g_chopshopCompatHashes.size() - 1);
-                    N::VEHICLE::ADD_VEHICLE_RECIPE(veh, g_chopshopCompatHashes[idx]);
-                    scanVehicleForChopshop(veh);
-                    pushToast("Installed Chopshop part!");
-                }
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopRemoveCompat:
-            if (inVeh) {
-                if (g_chopshopCompatHashes.empty()) scanVehicleForChopshop(veh);
-                if (!g_chopshopCompatHashes.empty()) {
-                    int idx = std::clamp(s.chopshopCompatIdx, 0, (int)g_chopshopCompatHashes.size() - 1);
-                    N::VEHICLE::REMOVE_VEHICLE_RECIPE(veh, g_chopshopCompatHashes[idx]);
-                    scanVehicleForChopshop(veh);
-                    pushToast("Removed Chopshop part");
-                }
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopInstallAllCompat:
-            if (inVeh) {
-                int applied = 0;
-                for (const auto& r : data::kVehicleRecipes) {
-                    if (N::VEHICLE::IS_RECIPE_AVAILABLE_FOR_VEHICLE(veh, r.hash)) {
-                        N::VEHICLE::ADD_VEHICLE_RECIPE(veh, r.hash);
-                        ++applied;
-                    }
-                }
-                N::VEHICLE::SET_VEHICLE_FIXED(veh);
-                N::VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
-                N::VEHICLE::SET_VEHICLE_MUD_LEVEL(veh, 0.0f);
-                scanVehicleForChopshop(veh);
-                pushToast("Installed " + std::to_string(applied) + " compatible Chopshop mod(s) + repaired!");
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopApplyPaintSwatch:
-            if (inVeh) {
-                constexpr int n = (int)(sizeof(data::kChopshopPaintSwatches) / sizeof(data::kChopshopPaintSwatches[0]));
-                const auto& sw = data::kChopshopPaintSwatches[std::clamp(s.chopshopPaintSwatchIdx, 0, n - 1)];
-                N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(veh, sw.r, sw.g, sw.b);
-                pushToast(std::string("Chopshop Paint: ") + sw.label);
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopApplyCustomRgb:
-            if (inVeh) {
-                N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(veh,
-                    std::clamp(s.chopshopRgbR, 0, 255),
-                    std::clamp(s.chopshopRgbG, 0, 255),
-                    std::clamp(s.chopshopRgbB, 0, 255));
-                pushToast("Applied custom RGB Chopshop paint!");
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopApplyLookPreset:
-            if (inVeh) {
-                if (g_chopshopPresetIndices.empty()) scanVehicleForChopshop(veh);
-                if (!g_chopshopPresetIndices.empty()) {
-                    int idx = std::clamp(s.chopshopPresetIdx, 0, (int)g_chopshopPresetIndices.size() - 1);
-                    const auto& vp = data::kVehicleLookPresets[g_chopshopPresetIndices[idx]];
-                    N::VEHICLE::SET_VEHICLE_PRESET(veh, vp.presetHash);
-                    pushToast(std::string("Applied Chopshop Build: ") + vp.label);
-                }
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::ChopshopToggleExtra:
-            if (inVeh) {
-                static bool s_extraOff[16]{};
-                int slot = std::clamp(s.chopshopExtraSlot, 1, 12);
-                s_extraOff[slot] = !s_extraOff[slot];
-                N::VEHICLE::SET_VEHICLE_EXTRA(veh, slot, s_extraOff[slot]);
-                pushToast("Vehicle Extra #" + std::to_string(slot) + (s_extraOff[slot] ? ": OFF" : ": ON"));
-            } else pushToast("Enter a vehicle first");
-            break;
-        case ActionId::TrafficKillNearbyEngines: {
-            int cnt = 0;
-            for (int i = 0; i < vehN; ++i) {
-                Vehicle v(g_vehBuf[i]);
-                if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                if (vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) <= 65.0f) {
-                    N::VEHICLE::SET_VEHICLE_ENGINE_ON(v, false, true, true);
-                    N::VEHICLE::SET_VEHICLE_ENGINE_HEALTH(v, 0.0f);
-                    N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, 0.0f);
-                    ++cnt;
-                }
-            }
-            pushToast("Killed engines on " + std::to_string(cnt) + " nearby vehicles!");
-        } break;
-        case ActionId::TrafficBurstNearbyTyres: {
-            int cnt = 0;
-            for (int i = 0; i < vehN; ++i) {
-                Vehicle v(g_vehBuf[i]);
-                if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                if (vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) <= 65.0f) {
-                    for (int t = 0; t < 6; ++t) N::VEHICLE::SET_VEHICLE_TYRE_BURST(v, t, true, 1000.0f);
-                    ++cnt;
-                }
-            }
-            pushToast("Burst tyres on " + std::to_string(cnt) + " nearby vehicles!");
-        } break;
-        case ActionId::TrafficTriggerNearbyAlarms: {
-            int cnt = 0;
-            for (int i = 0; i < vehN; ++i) {
-                Vehicle v(g_vehBuf[i]);
-                if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                if (vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) <= 65.0f) {
-                    N::VEHICLE::SET_VEHICLE_ALARM(v, true);
-                    N::VEHICLE::START_VEHICLE_ALARM(v);
-                    ++cnt;
-                }
-            }
-            pushToast("Triggered alarms on " + std::to_string(cnt) + " nearby vehicles!");
-        } break;
-        case ActionId::TrafficDiscoLightsBurst: {
-            int cnt = 0;
-            for (int i = 0; i < vehN; ++i) {
-                Vehicle v(g_vehBuf[i]);
-                if (!N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                if (vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) <= 65.0f) {
-                    int r = (i * 97 + (int)(g_simTime * 180.0f)) % 255;
-                    int g = (i * 53 + (int)(g_simTime * 230.0f) + 85) % 255;
-                    int b = (i * 131 + (int)(g_simTime * 140.0f) + 170) % 255;
-                    N::VEHICLE::SET_VEHICLE_LIGHTS(v, 2);
-                    N::VEHICLE::SET_VEHICLE_FULLBEAM(v, true);
-                    N::ENTITY::_SET_LIGHTS_COLOR_FOR_ENTITY(v, r, g, b);
-                    N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(v, r, g, b);
-                    ++cnt;
-                }
-            }
-            pushToast("Disco lights & paint on " + std::to_string(cnt) + " vehicles!");
         } break;
 
         case ActionId::UnloadScriptHook: shviRequestUnload(); break;
@@ -2713,24 +1848,27 @@ void tickFeatures() {
     else if (g_meleeWindowTicks > 0) --g_meleeWindowTicks;
     const bool meleeNeedPools = (s.superPunch || s.explosiveMelee) && !inVeh && (meleeSwingNow || g_meleeWindowTicks > 0);
     const bool needPedAuraLoop =
-        s.chams3d || s.bowlingBallCrowd || s.hostileKillAura || s.cashPinata ||
+        s.chams3d || s.bowlingBallCrowd || s.hostileKillAura ||
         s.oneTapHeadshots || s.headshotLockOffset || s.targetLockThruCover ||
         s.enemyBlanksAura || s.enemiesDropWeapons || s.drunkCityAura ||
         s.pacifyHandsUpAura || s.piedPiperCrowd || s.stareDownAura ||
         s.iceSlideCorpses || s.muteNpcChatterAura || s.muteScriptedNpcChatter ||
         s.hunterTrackingTrails || s.buoyantRagdolls || s.tameWildlife || s.wildlifeTruce ||
         (s.avianFlockIdx > 0) || s.npcRiotMode || s.gangWars || s.meleeAutoBlock ||
-        s.noEnemyMeleeSwings || s.politeCarjack || s.noPedCarDodging || s.npcDanceParty ||
+        s.noEnemyMeleeSwings || s.politeCarjack || s.npcDanceParty ||
         s.freezeNearbyWorld || s.worldZeroGFloat || s.tornadoVortex || s.repelForceField ||
         s.pedGravityOrbit || s.expTimeFreezeBubble;
+    static int s_distantLodTick = 0;
+    const bool runDistantLodThisTick = s.distantTrafficLod && (++s_distantLodTick >= 20);
+    if (runDistantLodThisTick) s_distantLodTick = 0;
     const bool needVehAuraLoop =
-        s.distantTrafficLod || s.ghostThroughTraffic || s.trafficPlowAura ||
+        runDistantLodThisTick || s.ghostThroughTraffic || s.trafficPlowAura ||
         s.impactShockwaveBumper || s.quicksandTraffic || s.freezeNearbyWorld ||
         s.worldZeroGFloat || s.tornadoVortex || s.repelForceField || s.vehicleMagnet ||
         (s.trafficChaosIdx > 0) || s.expTimeFreezeBubble || s.expDominoTraffic;
 
     // Stability: NEVER scan all 3 entity pools (especially CObject!) just because a menu button was clicked!
-    // Submodule actions (Arthur, Scene Studio, Spawner, CharSwap, Telemetry) never use g_pedBuf/g_vehBuf/g_objBuf,
+    // Submodule actions (Scene Studio, Spawner, CharSwap, Telemetry) never use g_pedBuf/g_vehBuf/g_objBuf,
     // and scanning CObject mints hundreds of fwScriptGuid entries into GTA VI's internal allocator.
     const bool needPedPool = meleeNeedPools || needPedAuraLoop || s.zeusStormAura || s.aimAssistAds ||
                              s.showTacticalRadar || s.espPeds || s.espWildlife ||
@@ -2780,7 +1918,6 @@ void tickFeatures() {
                 int fixed = 0;
                 if (s.noclip && (s.freeCamEnabled || s.sceneStudioCam)) { s.noclip = false; ++fixed; }
                 if (s.freeCamEnabled && s.sceneStudioCam) { s.freeCamEnabled = false; ++fixed; }
-                if (arthur::isMorphedAsHorse() && s.superRun) { s.superRun = false; ++fixed; }
                 if (s.ghostThroughTraffic && s.trafficPlowAura) { s.ghostThroughTraffic = false; ++fixed; }
                 if (s.freezeNearbyWorld && (s.worldZeroGFloat || s.tornadoVortex || s.repelForceField)) { s.freezeNearbyWorld = false; ++fixed; }
                 if (s.freezeClock && s.syncSystemClock) { s.syncSystemClock = false; ++fixed; }
@@ -2792,14 +1929,13 @@ void tickFeatures() {
             }
             if (a == ActionId::PanicResetAll) {
                 // Safely disable ALL active gameplay mods while keeping UI layout, bookmarks, keybinds & saved body!
-                g_arenaStreamFreezeTicks = 0;
-                arthur::handleAction(ActionId::ArthurDismissHorse, s, player, veh, pPos, pHeadDeg);
+                zombie_chaos::cancelArenaStreamGuard();
                 charswap_econ::handleAction(ActionId::CharSwapRestoreOriginal, s, player, veh, pPos, pHeadDeg);
-                // Refresh player handle after any character/horse restore!
+                // Refresh player handle after any character restore!
                 Ped freshPlayer = N::PLAYER::PLAYER_PED_ID();
                 if (freshPlayer.valid()) player = freshPlayer;
                 world_missions::resetAll(s);
-                clearAllSpawnedZombies();
+                zombie_chaos::clearAllSpawnedZombies();
                 spawner::cancelPendingSpawns();
                 if (void* lp = shades::engine::rage::getLocalPlayerPed()) {
                     shades::engine::rage::setEntityAllProofs(lp, false);
@@ -2848,7 +1984,7 @@ void tickFeatures() {
                     !charswap_econ::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !combat_veh_tweaks::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !scene_creator::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
-                    !arthur::handleAction(a, s, player, veh, pPos, pHeadDeg))
+                    !chopshop::handleAction(a, s, veh, inVeh))
                 {
                     // Lazily populate ped/veh/obj pools ONLY when a legacy action actually runs!
                     if (poolsReady && !legacyPoolsLoaded) {
@@ -2856,13 +1992,15 @@ void tickFeatures() {
                         if (!needVehPool) vehN = shades::engine::pools::getAllVehicles(g_vehBuf, kMaxPool);
                         legacyPoolsLoaded = true;
                     }
-                    if (poolsReady && objN == 0 &&
-                        (a == ActionId::ShatterBreakableProps || a == ActionId::RepairBrokenProps ||
-                         a == ActionId::UnanchorStreetProps || a == ActionId::ResetLootContainers))
-                    {
-                        objN = worldGetAllObjects(g_objBuf, kMaxPool);
+                    if (!zombie_chaos::handleAction(a, s, player, veh, moveEnt, pPos, camForwardVec(), g_simTime, g_vehBuf, vehN)) {
+                        if (poolsReady && objN == 0 &&
+                            (a == ActionId::ShatterBreakableProps || a == ActionId::RepairBrokenProps ||
+                             a == ActionId::UnanchorStreetProps || a == ActionId::ResetLootContainers))
+                        {
+                            objN = worldGetAllObjects(g_objBuf, kMaxPool);
+                        }
+                        handleAction(a, s, player, veh, inVeh, pedN, vehN, objN);
                     }
-                    handleAction(a, s, player, veh, inVeh, pedN, vehN, objN);
                 }
             });
         }
@@ -3009,7 +2147,7 @@ void tickFeatures() {
     }
 
     const bool needCamFwd = s.controllableRagdoll || s.superRun || s.superSwim || s.superPunch || s.explosiveMelee ||
-                            s.noclip || (s.specialGunIdx > 0) || (s.fireRateMult > 1.05f) ||
+                            s.noclip || (s.specialGunIdx > 0) ||
                             s.gravityGun || s.aimAssistAds || s.bowlingBallCrowd ||
                             s.tornadoVortex || (s.avianFlockIdx == 2);
     Vec3 fwd = needCamFwd ? camForwardVec() : Vec3{ 0.0f, 1.0f, 0.0f, 0.0f };
@@ -3140,12 +2278,7 @@ void tickFeatures() {
         if (vLen(push) > 0.01f) N::ENTITY::APPLY_FORCE_TO_ENTITY(player, 1, vScale(vNorm(push), 1.4f), { 0, 0, 0, 0 });
     }
 
-    // Hold-to-Turbo-Mash QTE Assist & Keep Engine On Exit & Agile Vehicle Entry
-    if (s.qteTurboMash) {
-        if ((GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) {
-            if (((int)(g_simTime * 30.0f) & 1) == 0) N::PAD::SET_CONTROL_VALUE_NEXT_FRAME(0, 0x8AAA0AD4u, 1.0f);
-        }
-    }
+    // Keep Engine On Exit & Agile Vehicle Entry
     if (inVeh) g_lastDrivenKeepEngine = veh;
     else if (s.keepEngineOnExit && g_lastDrivenKeepEngine.valid() && N::ENTITY::DOES_ENTITY_EXIST(g_lastDrivenKeepEngine)) {
         N::VEHICLE::SET_VEHICLE_ENGINE_ON(g_lastDrivenKeepEngine, true, true, false);
@@ -3176,7 +2309,6 @@ void tickFeatures() {
     if (s.everyoneIgnores || g_prevEveryoneIgnores) { N::PLAYER::SET_EVERYONE_IGNORE_PLAYER(player, s.everyoneIgnores); g_prevEveryoneIgnores = s.everyoneIgnores; }
     if (std::fabs(s.healthRegenMult - 1.0f) > 0.01f) N::PLAYER::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER(0, s.healthRegenMult);
     if (s.maxHealthBoost > 0) N::PED::SET_PED_MAX_HEALTH(player, s.maxHealthBoost);
-    if (s.playerHeightCm >= 100) N::PED::SET_PED_HEIGHT_CM(player, s.playerHeightCm);
     if (std::fabs(s.animMoveSpeed - 1.0f) > 0.01f) N::PED::SET_PED_MOVE_RATE_OVERRIDE(player, s.animMoveSpeed);
     if (std::fabs(s.aiDamageTakenMult - 1.0f) > 0.01f) N::PED::_SET_TOTAL_PED_DAMAGE_FROM_AI(player, s.aiDamageTakenMult);
     if (std::fabs(s.personalTimeScale - 1.0f) > 0.01f) N::PLAYER::SET_PLAYER_TIME_SCALE_OVERRIDE(0, s.personalTimeScale);
@@ -3246,7 +2378,7 @@ void tickFeatures() {
             }
         }
     } else if (g_prevSuperRunMoveRate) {
-        if (!arthur::isMorphedAsHorse()) N::PED::RESET_PED_MOVE_RATE_OVERRIDE(player);
+        N::PED::RESET_PED_MOVE_RATE_OVERRIDE(player);
         g_superRunRate = 1.0f;
         g_prevSuperRunMoveRate = false;
         g_superRunAirGrace = 0;
@@ -3537,15 +2669,6 @@ void tickFeatures() {
             if (s.partnerOverdrive) { N::PED::SET_PED_ACCURACY(part, 100); N::PED::SET_PED_CAN_RAGDOLL(part, false); N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(part, 0.0f); }
         }
     }
-    if (!g_bodyguards.empty()) {
-        Guid grp = N::PED::GET_PED_GROUP_INDEX(player);
-        if (grp.valid()) N::PED::SET_GROUP_FORMATION(grp, s.squadFormationIdx);
-        for (Ped bg : g_bodyguards) {
-            if (!N::ENTITY::DOES_ENTITY_EXIST(bg)) continue;
-            N::ENTITY::SET_ENTITY_INVINCIBLE(bg, s.bodyguardGodMode);
-            N::ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(bg, s.bodyguardAggroDecoy);
-        }
-    }
 
     // ---- 2. TELEPORT / NOCLIP / FREEZE (KB + Full XInput Controller) ----
     if (s.noclip && !s.sceneStudioCam) {
@@ -3618,12 +2741,7 @@ void tickFeatures() {
         g_prevInfAllAmmo = s.infAllAmmo;
     }
     Hash curWep = 0;
-    const bool needCurWep = (!s.wpnOneHitKill && !s.wpnNonLethal && std::fabs(s.weaponDamageMult - 1.0f) > 0.01f) ||
-                            (s.specialGunIdx > 0) || (s.fireRateMult > 1.05f);
-    if (needCurWep && N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWep) && curWep != 0) {
-        if (!s.wpnOneHitKill && !s.wpnNonLethal && std::fabs(s.weaponDamageMult - 1.0f) > 0.01f)
-            N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(player, curWep, s.weaponDamageMult);
-    }
+    if (s.specialGunIdx > 0) N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWep);
     if (s.accuracyFloor > 0.01f) N::PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER(0, s.accuracyFloor);
     if (s.hideHeldWeapon || g_prevHideHeldWeapon) { N::WEAPON::SET_PED_CURRENT_WEAPON_VISIBLE(player, !s.hideHeldWeapon); g_prevHideHeldWeapon = s.hideHeldWeapon; }
     if (s.flashlightAlwaysOn) {
@@ -3637,46 +2755,11 @@ void tickFeatures() {
     }
     g_prevTargetingMode = s.gameTargetingModeIdx;
 
-    const bool needAimState = s.adsBulletTime || s.gravityGun || s.aimAssistAds || (s.fireRateMult > 1.05f);
-    const bool needShootState = (s.specialGunIdx > 0) || s.gravityGun || (s.fireRateMult > 1.05f);
+    const bool needAimState = s.adsBulletTime || s.gravityGun || s.aimAssistAds;
+    const bool needShootState = (s.specialGunIdx > 0) || s.gravityGun;
     bool isAiming = needAimState ? N::PLAYER::IS_PLAYER_FREE_AIMING(0) : false;
     bool isShooting = needShootState ? N::PED::IS_PED_SHOOTING(player) : false;
 
-    // Fire Rate Amplifier (1.5x - 5.0x): boosts weapon cycle speed + fires real amplified bonus rounds along aim!
-    if (s.fireRateMult > 1.05f && curWep != 0 && !N::WEAPON::IS_WEAPON_MELEE_WEAPON(curWep)) {
-        const bool holdingTrigger = isShooting ||
-            (isAiming && (((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) || (N::PAD::GET_CONTROL_NORMAL(0, 0x07CE1E61u) > 0.35f)));
-        if (holdingTrigger) {
-            N::PED::SET_PED_MOVE_RATE_OVERRIDE(player, std::clamp(s.fireRateMult, 1.0f, 3.0f));
-            g_prevFireRateMoveRate = true;
-            int cadence = std::max(1, static_cast<int>(std::round(6.0f / s.fireRateMult)));
-            if (++g_fireRateTick >= cadence) {
-                g_fireRateTick = 0;
-                Vec3 camPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
-                Vec3 hitP{}; Entity hitE{};
-                raycastFromCam(moveEnt, 150.0f, hitP, hitE);
-                Vec3 startP = vAdd(pPos, vAdd(vScale(fwd, 0.9f), Vec3{ 0.0f, 0.0f, 0.55f, 0.0f }));
-                if (vLen(vSub(hitP, startP)) < 2.0f) hitP = vAdd(camPos, vScale(fwd, 90.0f));
-                int extraRounds = (s.fireRateMult >= 4.0f) ? 2 : 1;
-                for (int r = 0; r < extraRounds; ++r) {
-                    float jitter = (r == 0) ? 0.0f : 0.12f;
-                    Vec3 aimPt{ hitP.x + jitter, hitP.y - jitter, hitP.z + jitter * 0.5f, 0.0f };
-                    N::WEAPON::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(
-                        startP, aimPt, 45, true, curWep, player, true, 240.0f, false, player, veh);
-                }
-            }
-        } else {
-            g_fireRateTick = 0;
-            if (g_prevFireRateMoveRate && !g_prevSuperRunMoveRate) {
-                if (!arthur::isMorphedAsHorse()) N::PED::RESET_PED_MOVE_RATE_OVERRIDE(player);
-                g_prevFireRateMoveRate = false;
-            }
-        }
-    } else if (g_prevFireRateMoveRate) {
-        if (!g_prevSuperRunMoveRate) N::PED::RESET_PED_MOVE_RATE_OVERRIDE(player);
-        g_prevFireRateMoveRate = false;
-        g_fireRateTick = 0;
-    }
     float desiredTs = (s.adsBulletTime && isAiming) ? 0.30f : s.worldTimeScale;
     if (std::fabs(desiredTs - g_prevWorldTimeScale) > 0.01f || std::fabs(desiredTs - 1.0f) > 0.01f) {
         N::WORLD::SET_TIME_SCALE(desiredTs);
@@ -3916,7 +2999,6 @@ void tickFeatures() {
         if (s.vehInvisible || g_prevVehInvisible) { N::ENTITY::SET_ENTITY_VISIBLE(veh, !s.vehInvisible); g_prevVehInvisible = s.vehInvisible; }
         if (s.vehGhost) { N::ENTITY::SET_ENTITY_ALPHA(veh, 102, false); g_prevVehGhost = true; }
         else if (g_prevVehGhost) { N::ENTITY::RESET_ENTITY_ALPHA(veh); g_prevVehGhost = false; }
-        if (s.vehTintRgbIdx > 0) { int r, g, b; colorFromPreset(s.vehTintRgbIdx, g_simTime, r, g, b); N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(veh, r, g, b); }
         if (s.vehDirtOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, s.vehDirtOverride);
         if (s.vehMudOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_MUD_LEVEL(veh, s.vehMudOverride);
         if (s.vehWetOverride >= 0.0f) N::VEHICLE::_SET_VEHICLE_WET_LEVEL(veh, s.vehWetOverride);
@@ -3924,9 +3006,7 @@ void tickFeatures() {
         if (s.vehLightIntensity > 1.05f) N::ENTITY::_SET_LIGHTS_INTENSITY_FOR_ENTITY(veh, s.vehLightIntensity);
         if (s.vehLightRgbIdx > 0) { int r, g, b; colorFromPreset(s.vehLightRgbIdx, g_simTime, r, g, b); N::ENTITY::_SET_LIGHTS_COLOR_FOR_ENTITY(veh, r, g, b); }
         if (std::fabs(s.vehPowerMult - 1.0f) > 0.05f) N::VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE(veh, s.vehPowerMult);
-        if (s.vehTopSpeedBonus > 0.5f) N::VEHICLE::MODIFY_VEHICLE_TOP_SPEED(veh, s.vehTopSpeedBonus);
         if (s.vehSpeedLimiter > 1.0f) N::ENTITY::SET_ENTITY_MAX_SPEED(veh, s.vehSpeedLimiter);
-        if (s.driftMode || g_prevVehDrift) { N::VEHICLE::_SET_VEHICLE_REDUCE_GRIP(veh, s.driftMode); g_prevVehDrift = s.driftMode; }
         if (s.gearboxLockIdx > 0) N::VEHICLE::_SET_VEHICLE_GEAR_RANGE(veh, s.gearboxLockIdx, s.gearboxLockIdx);
         if (s.burnoutMode || g_prevVehBurnout) { N::VEHICLE::SET_VEHICLE_BURNOUT(veh, s.burnoutMode); g_prevVehBurnout = s.burnoutMode; }
         if (s.handbrakeLock || g_prevVehHandbrake) { N::VEHICLE::SET_VEHICLE_HANDBRAKE(veh, s.handbrakeLock); g_prevVehHandbrake = s.handbrakeLock; }
@@ -3944,16 +3024,6 @@ void tickFeatures() {
         if (s.slipstreamDraft || g_prevVehSlipstream) { N::VEHICLE::SET_ENABLE_VEHICLE_SLIPSTREAMING(s.slipstreamDraft); g_prevVehSlipstream = s.slipstreamDraft; }
         if (s.doorsNeverBreak) for (int d = 0; d < 6; ++d) N::VEHICLE::SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(veh, d, false);
         if (s.antiClimbHull) N::ENTITY::SET_CAN_CLIMB_ON_ENTITY(veh, false);
-        if (!s.vehFlyMode && s.vehZeroGravity) {
-            // Pure buoyancy force (avoids faulting VEHICLE::SET_VEHICLE_GRAVITY 0x588ADBCC60B33179)
-            N::WORLD::ACTIVATE_PHYSICS(veh);
-            Vec3 vv = N::ENTITY::GET_ENTITY_VELOCITY(veh);
-            float nz = std::clamp(vv.z + 0.36f, -0.25f, 2.6f);
-            N::ENTITY::SET_ENTITY_VELOCITY(veh, { vv.x, vv.y, nz, 0.0f });
-            g_prevVehZeroG = true;
-        } else if (g_prevVehZeroG) {
-            g_prevVehZeroG = false;
-        }
         if (s.vehFrictionOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_FRICTION_OVERRIDE(veh, s.vehFrictionOverride);
         if (s.heliFlightAssist) N::VEHICLE::_SET_HELI_FLIGHT_ASSIST(veh, true);
         if (s.muteStallWarning) N::AUDIO::ENABLE_STALL_WARNING_SOUNDS(veh, false);
@@ -4035,92 +3105,6 @@ void tickFeatures() {
         } else if (s.chauffeurWander) {
             N::PED::TASK_VEHICLE_DRIVE_WANDER(player, veh, s.autopilotSpeed);
         }
-
-        // Phase 8: Only refresh Chopshop from instant per-model cache on vehicle enter (NEVER freeze 550ms!)
-        {
-            uint64_t vm = N::ENTITY::GET_ENTITY_MODEL(veh);
-            if (vm != 0 && vm != g_chopshopLastVehModel) {
-                g_chopshopLastVehModel = vm;
-                if (g_chopshopCompatIdxCache.find(vm) != g_chopshopCompatIdxCache.end()) {
-                    scanVehicleForChopshop(veh);
-                } else {
-                    std::snprintf(g_chopshopStatusCache, sizeof(g_chopshopStatusCache), "Press Scan Current Vehicle to probe mods");
-                }
-            }
-        }
-        // Phase 8: Rainbow Car Paint (HSV smooth cycle from LeonidaLoader)
-        if (s.vehRainbowPaint) {
-            float hue = std::fmod(g_simTime * s.vehRainbowSpeed * 60.0f, 360.0f);
-            float c = 1.0f;
-            float x = c * (1.0f - std::fabs(std::fmod(hue / 60.0f, 2.0f) - 1.0f));
-            float rf = 0, gf = 0, bf = 0;
-            if      (hue < 60.0f)  { rf = c; gf = x; bf = 0; }
-            else if (hue < 120.0f) { rf = x; gf = c; bf = 0; }
-            else if (hue < 180.0f) { rf = 0; gf = c; bf = x; }
-            else if (hue < 240.0f) { rf = 0; gf = x; bf = c; }
-            else if (hue < 300.0f) { rf = x; gf = 0; bf = c; }
-            else                   { rf = c; gf = 0; bf = x; }
-            N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(veh, (int)(rf * 255.0f), (int)(gf * 255.0f), (int)(bf * 255.0f));
-        }
-        // Phase 8: Drive in Air / Sky Flight (velocity buoyancy — avoids faulting SET_VEHICLE_GRAVITY native in GTA VI!)
-        if (s.vehDriveInAir) {
-            g_vehDriveAirActive = true;
-            const bool padFly = featPad.connected && !g_menuOpen.load();
-            const bool kbFly  = !g_menuOpen.load();
-
-            float mFwd = 0.0f, mRight = 0.0f, mUp = 0.0f;
-            bool boost = false;
-            if (kbFly) {
-                if (GetAsyncKeyState('W') & 0x8000) mFwd += 1.0f;
-                if (GetAsyncKeyState('S') & 0x8000) mFwd -= 1.0f;
-                if (GetAsyncKeyState('D') & 0x8000) mRight += 1.0f;
-                if (GetAsyncKeyState('A') & 0x8000) mRight -= 1.0f;
-                if (GetAsyncKeyState(VK_SPACE) & 0x8000)    mUp += 1.0f;
-                if (GetAsyncKeyState(VK_LCONTROL) & 0x8000) mUp -= 1.0f;
-                if (GetAsyncKeyState(VK_SHIFT) & 0x8000)    boost = true;
-            }
-            if (padFly) {
-                // Left stick moves/drives around; Right stick naturally rotates camera to look around!
-                mFwd   += featPad.ly;
-                mRight += featPad.lx;
-                // DualSense X (kBtnA) = Climb Up | DualSense Circle (kBtnB) = Descend Down
-                if (featPad.held(shades::engine::gamepad::kBtnA)) mUp += 1.0f;
-                if (featPad.held(shades::engine::gamepad::kBtnB)) mUp -= 1.0f;
-                if (featPad.rt > 0.25f) boost = true;
-            }
-            mFwd   = std::clamp(mFwd,   -1.0f, 1.0f);
-            mRight = std::clamp(mRight, -1.0f, 1.0f);
-            mUp    = std::clamp(mUp,    -1.0f, 1.0f);
-
-            Vec3 camF = camForwardVec();
-            Vec3 flatF = vNorm({ camF.x, camF.y, 0.0f, 0.0f });
-            Vec3 flatR = vNorm({ flatF.y, -flatF.x, 0.0f, 0.0f });
-            const float hSpeed = boost ? 58.0f : 28.0f;
-            const float vSpeed = boost ? 26.0f : 15.0f;
-
-            if (std::fabs(mFwd) > 0.02f || std::fabs(mRight) > 0.02f || std::fabs(mUp) > 0.02f) {
-                Vec3 desiredVel{
-                    (flatF.x * mFwd + flatR.x * mRight) * hSpeed,
-                    (flatF.y * mFwd + flatR.y * mRight) * hSpeed,
-                    mUp * vSpeed,
-                    0.0f
-                };
-                N::ENTITY::SET_ENTITY_VELOCITY(veh, desiredVel);
-                // Smoothly align vehicle heading with camera yaw while steering/moving in air
-                if (std::fabs(mFwd) > 0.05f || std::fabs(mRight) > 0.05f) {
-                    float targetYawRad = std::atan2(-flatF.x, flatF.y);
-                    N::ENTITY::SET_ENTITY_HEADING(veh, targetYawRad);
-                }
-            } else {
-                // Smooth hover-brake when no input is pressed (zero drift, zero drop)
-                Vec3 curV = N::ENTITY::GET_ENTITY_VELOCITY(veh);
-                N::ENTITY::SET_ENTITY_VELOCITY(veh, { curV.x * 0.84f, curV.y * 0.84f, 0.0f, 0.0f });
-            }
-        } else if (g_vehDriveAirActive) {
-            g_vehDriveAirActive = false;
-        }
-    } else {
-        g_vehDriveAirActive = false;
     }
 
     // Phase 8: Black Hole Gun & Shoot Vehicles Gun (Controller + KB reliable!)
@@ -4199,211 +3183,6 @@ void tickFeatures() {
                 g_shootVehCooldown = 60;
             }
         }
-    }
-
-    // Hidden 3D Zombie Arena IMAP Stream-Settle Guard (holds player aloft for <=65 ticks until 3D arena floor collision lands!)
-    if (g_arenaStreamFreezeTicks > 0) {
-        --g_arenaStreamFreezeTicks;
-        if ((g_arenaStreamFreezeTicks % 10) == 0) xnat::requestImap(kZombieArenaImap64);
-        N::WORLD::REQUEST_COLLISION_AT_COORD(g_arenaStreamPos);
-        float gz = 0.0f;
-        bool floorReady = (g_arenaStreamFreezeTicks <= 50) &&
-                          (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ g_arenaStreamPos.x, g_arenaStreamPos.y, g_arenaStreamPos.z + 3.0f, 0.0f }, 0, &gz) != 0) &&
-                          (gz > 140.0f && gz < 160.0f);
-        if (floorReady) {
-            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(moveEnt, Vec3{ g_arenaStreamPos.x, g_arenaStreamPos.y, gz + 1.0f, 0.0f }, true, false, false, 0.0f);
-            N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, false);
-            g_arenaStreamFreezeTicks = 0;
-            pushToast("Hidden 3D Zombie Arena loaded! Floor collision active.");
-        } else if (g_arenaStreamFreezeTicks == 0) {
-            N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, false);
-        }
-    }
-
-    // Phase 8: Real GTA VI Zombie Horde Manager (TV Arena Walkers + Brutes in Open World!)
-    if (s.zombieHordeAuto && !g_prevZombieHordeAuto) {
-        g_zombieHordeTimer = 1.05f; // Spawn first zombie almost immediately when toggled ON!
-    } else if (!s.zombieHordeAuto && g_prevZombieHordeAuto) {
-        spawner::cancelQueuedByCallback(&onRealZombieSpawned);
-    }
-    g_prevZombieHordeAuto = s.zombieHordeAuto;
-
-    if (!g_spawnedZombies.empty() || s.zombieHordeAuto || g_zombiePending > 0) {
-        int aliveCount = 0;
-        const bool reassert = (++g_zombieManageTick >= 25);
-        if (reassert) g_zombieManageTick = 0;
-
-        for (int i = (int)g_spawnedZombies.size() - 1; i >= 0; --i) {
-            auto& z = g_spawnedZombies[i];
-            if (!z.ped.valid() || !N::ENTITY::DOES_ENTITY_EXIST(z.ped)) {
-                if (!z.countedDead) ++g_zombiesKilled;
-                g_spawnedZombies.erase(g_spawnedZombies.begin() + i);
-                continue;
-            }
-            if (N::ENTITY::IS_ENTITY_DEAD(z.ped)) {
-                if (!z.countedDead) { z.countedDead = true; ++g_zombiesKilled; }
-                z.deadTimer += ft;
-                if (z.deadTimer >= 9.0f) {
-                    N::ENTITY::SET_ENTITY_VISIBLE(z.ped, false);
-                    N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(z.ped, false, false);
-                    N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(z.ped, Vec3{ 0.0f, 0.0f, -500.0f, 0.0f });
-                    g_spawnedZombies.erase(g_spawnedZombies.begin() + i);
-                }
-                continue;
-            }
-            float dist = vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(z.ped, false));
-            if (dist > 115.0f) {
-                // Despawn stragglers far behind player so endless horde stays around you
-                N::ENTITY::SET_ENTITY_VISIBLE(z.ped, false);
-                N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(z.ped, Vec3{ 0.0f, 0.0f, -500.0f, 0.0f });
-                g_spawnedZombies.erase(g_spawnedZombies.begin() + i);
-                continue;
-            }
-            ++aliveCount;
-            if (!z.setupDone) {
-                if (z.setupDelayTicks > 0) {
-                    --z.setupDelayTicks;
-                } else {
-                    applyZombieBehavior(z.ped, player, s, z.isBrute, true);
-                    z.setupDone = true;
-                }
-            } else if (reassert) {
-                applyZombieBehavior(z.ped, player, s, z.isBrute, false);
-            }
-        }
-
-        if (s.zombieHordeAuto) {
-            g_zombieHordeTimer += ft;
-            int cap = std::clamp(s.zombieWaveSize, 2, 16);
-            // Cap to at most 2 pending spawns in flight so failed spawns NEVER flood the spawner queue!
-            if (g_zombieHordeTimer >= 1.15f && g_zombiePending < 2 && (aliveCount + g_zombiePending) < cap) {
-                g_zombieHordeTimer = 0.0f;
-                static int s_hordeAngleIdx = 0;
-                int k = s_hordeAngleIdx++;
-                float ang = (k * 2.39996f) + g_simTime * 0.25f; // golden-angle ring spread
-                const bool onSkyArena = (pPos.z > 120.0f);
-                float rad = onSkyArena ? (6.5f + (k % 3) * 2.0f) : (12.0f + (k % 4) * 2.5f);
-                Vec3 dst{ pPos.x + std::cos(ang) * rad, pPos.y + std::sin(ang) * rad, pPos.z, 0.0f };
-                bool isBrute = ((k % 4) == 3);
-                float faceDeg = std::fmod(std::atan2(pPos.x - dst.x, pPos.y - dst.y) * (180.0f / kPi) + 360.0f, 360.0f);
-                queueRealZombieAt(isBrute, dst, faceDeg);
-            }
-        }
-        std::snprintf(g_zombieStatusCache, sizeof(g_zombieStatusCache), "%d alive | %d killed", aliveCount, g_zombiesKilled);
-    }
-
-    // Apocalypse Fog & Blackout Atmosphere (cleanly restores on OFF!)
-    if (s.zombieAtmosphere) {
-        if (!g_prevZombieAtmo) {
-            N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(true);
-            N::GRAPHICS::SET_TIMECYCLE_MODIFIER(joaat("NG_filmic04"));
-            N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(0.75f);
-            g_prevZombieAtmo = true;
-        }
-    } else if (g_prevZombieAtmo) {
-        if (!s.cityBlackout) N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(false);
-        if (s.timecycleFilterIdx == 0 && s.fpsClarityPresetIdx == 0) N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
-        g_prevZombieAtmo = false;
-    }
-
-    // Phase 8: Zombie Apocalypse Mode (converts nearby ambient NPCs into unarmed shambling swarm!)
-    if (s.zombieApocalypse) {
-        if (++g_zombieTick >= 20) {
-            g_zombieTick = 0;
-            int converted = 0;
-            for (int i = 0; i < pedN && converted < 24; ++i) {
-                Ped p(g_pedBuf[i]);
-                if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p)) continue;
-                if (N::PED::IS_PED_IN_ANY_VEHICLE(p)) continue;
-                float d = vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(p, true));
-                if (d < 75.0f) {
-                    applyZombieBehavior(p, player, s, false, false);
-                    ++converted;
-                }
-            }
-        }
-    }
-
-    // Phase 8: Chaos Mode — Random Timed Events
-    static bool s_chaosPrevActive = false;
-    if (s.chaosModeEnabled) {
-        s_chaosPrevActive = true;
-        g_chaosTimer += ft;
-        if (g_chaosTimer >= std::max(4.0f, s.chaosIntervalSec)) {
-            g_chaosTimer = 0.0f;
-            static int s_chaosRoll = 0;
-            int ev = (s_chaosRoll++ + (int)(g_simTime * 13.0f)) % 8;
-            switch (ev) {
-                case 0: // Sky Launch Nearby Peds
-                    for (int i = 0; i < pedN; ++i) {
-                        Ped p(g_pedBuf[i]);
-                        if (p != player && N::ENTITY::DOES_ENTITY_EXIST(p) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(p, true)) < 50.0f) {
-                            N::PED::SET_PED_TO_RAGDOLL(p, 2500, 2500, 0x4349E22Bu);
-                            N::ENTITY::SET_ENTITY_VELOCITY(p, { 0, 0, 28.0f, 0 });
-                        }
-                    }
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Yeet All Nearby Peds!");
-                    break;
-                case 1: // Traffic Boost Madness
-                    for (int i = 0; i < vehN; ++i) {
-                        Vehicle v(g_vehBuf[i]);
-                        if (N::ENTITY::DOES_ENTITY_EXIST(v) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) < 65.0f) {
-                            N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, 55.0f);
-                        }
-                    }
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Turbo Traffic Surge!");
-                    break;
-                case 2: // Lightning Strike Near Player
-                    N::WEATHER::FORCE_LIGHTNING_FLASH_AT_COORDS(vAdd(pPos, Vec3{ 10.0f, 8.0f, 0.0f, 0 }));
-                    N::WORLD::ADD_EXPLOSION(vAdd(pPos, Vec3{ 12.0f, 8.0f, 0.0f, 0 }), 33, 1.0f, true, false, 0.4f);
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Zeus Lightning Bolt!");
-                    break;
-                case 3: // Disco Traffic Paint + Alarms
-                    for (int i = 0; i < vehN; ++i) {
-                        Vehicle v(g_vehBuf[i]);
-                        if (N::ENTITY::DOES_ENTITY_EXIST(v) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) < 60.0f) {
-                            N::VEHICLE::_SET_ENTITY_MATERIAL_TINT_RGB(v, (i * 83) % 255, (i * 151) % 255, (i * 211) % 255);
-                            N::VEHICLE::START_VEHICLE_ALARM(v);
-                        }
-                    }
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Disco Alarm Party!");
-                    break;
-                case 4: // Low Gravity Pulse
-                    N::WORLD::SET_GRAVITY_LEVEL(2);
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Moon Gravity!");
-                    break;
-                case 5: // Restore Gravity + Super Hop
-                    N::WORLD::SET_GRAVITY_LEVEL(0);
-                    N::ENTITY::SET_ENTITY_VELOCITY(moveEnt, { 0, 0, 18.0f, 0 });
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Surprise Super Hop!");
-                    break;
-                case 6: // Burst All Traffic Tyres
-                    for (int i = 0; i < vehN; ++i) {
-                        Vehicle v(g_vehBuf[i]);
-                        if (v != veh && N::ENTITY::DOES_ENTITY_EXIST(v) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) < 55.0f) {
-                            for (int t = 0; t < 4; ++t) N::VEHICLE::SET_VEHICLE_TYRE_BURST(v, t, true, 1000.0f);
-                        }
-                    }
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Blown Traffic Tyres!");
-                    break;
-                default: // Nearby Vehicle Pop-Up (direct velocity wakes parked cars!)
-                    for (int i = 0; i < vehN; ++i) {
-                        Vehicle v(g_vehBuf[i]);
-                        if (v != veh && N::ENTITY::DOES_ENTITY_EXIST(v) && vDist(pPos, N::ENTITY::GET_ENTITY_COORDS(v, true)) < 55.0f) {
-                            N::ENTITY::SET_ENTITY_VELOCITY(v, { 0, 0, 18.0f, 0 });
-                        }
-                    }
-                    std::snprintf(g_chaosEventCache, sizeof(g_chaosEventCache), "CHAOS: Bouncing Traffic!");
-                    break;
-            }
-            pushToast(g_chaosEventCache);
-        }
-    } else {
-        if (s_chaosPrevActive) {
-            N::WORLD::SET_GRAVITY_LEVEL(s.worldGravityIdx);
-            s_chaosPrevActive = false;
-        }
-        g_chaosTimer = 0.0f;
     }
 
     // ---- 5. WORLD, CHAOS SUBFOLDERS, EXPERIMENTAL SCRIPTS, ESP & CHAMS ----
@@ -4517,7 +3296,6 @@ void tickFeatures() {
                 N::ENTITY::SET_ENTITY_VELOCITY(p, { pushDir.x * power, pushDir.y * power, upSpd, 0.0f });
             }
             if (s.hostileKillAura && dist < 18.0f && N::PED::IS_PED_IN_COMBAT(p, player)) N::PED::_FORCE_PED_DEATH(p, player, 0);
-            if (s.cashPinata) N::PED::SET_PED_MONEY(p, 500);
             if (s.oneTapHeadshots) N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(p, 10.0f);
             if (s.headshotLockOffset) N::ENTITY::_SET_ENTITY_LOCKON_POINT_OFFSET(p, { 0, 0, 0.55f, 0 });
             if (s.targetLockThruCover) N::ENTITY::SET_ENTITY_CAN_BE_TARGETED_WITHOUT_LOS(p, true);
@@ -4557,7 +3335,6 @@ void tickFeatures() {
                 N::PED::SET_PED_COMBAT_ATTRIBUTES(p, 46, false);
                 N::PED::TASK_FLEE_PED(p, player, 0, 0);
             }
-            if (s.noPedCarDodging) N::PED::SET_PED_CONFIG_FLAG(p, 0x1DD, true);
             if (s.npcDanceParty && !N::PED::GET_IS_ANIMAL(p) && !N::PED::IS_PED_IN_ANY_VEHICLE(p) && dist < 32.0f) {
                 const auto& dp = data::kEmotePresets[i % 14];
                 shades::engine::ScriptCtxGuard ctx;
@@ -4602,7 +3379,7 @@ void tickFeatures() {
         Vec3 diff = vSub(vp, pPos);
         float dist = vLen(diff);
 
-        if (s.distantTrafficLod && dist > 25.0f) N::VEHICLE::SET_VEHICLE_LOD_MULTIPLIER(v, 0.35f);
+        if (runDistantLodThisTick && dist > 25.0f) N::VEHICLE::SET_VEHICLE_LOD_MULTIPLIER(v, 0.35f);
         if (dist > 75.0f) continue;
 
         if (s.ghostThroughTraffic && inVeh && dist < 20.0f) N::ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(veh, v, true);
@@ -4676,31 +3453,6 @@ void tickFeatures() {
         else N::GRAPHICS::ANIMPOSTFX_STOP(0xC9B1AD37u);
         g_prevFocusFx = s.focusScreenFx;
     }
-    if (s.timecycleFilterIdx != g_prevTimecycleIdx || std::fabs(s.filterStrength - g_prevFilterStrength) > 0.02f) {
-        constexpr int tn = (int)(sizeof(data::kTimecycleFilters) / sizeof(data::kTimecycleFilters[0]));
-        int idx = std::clamp(s.timecycleFilterIdx, 0, tn - 1);
-        if (idx == 0) {
-            if (s.smoothFilterFade) N::GRAPHICS::SET_TRANSITION_OUT_OF_TIMECYCLE_MODIFIER(0.6f);
-            else N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
-        } else {
-            N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(s.filterStrength);
-            if (s.smoothFilterFade && g_prevTimecycleIdx != 0 && g_prevTimecycleIdx != idx)
-                N::GRAPHICS::SET_TRANSITION_TIMECYCLE_MODIFIER(data::kTimecycleFilters[idx].hash, 0.6f);
-            else
-                N::GRAPHICS::SET_TIMECYCLE_MODIFIER(data::kTimecycleFilters[idx].hash);
-            N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(s.filterStrength);
-        }
-        g_prevTimecycleIdx = idx;
-        g_prevFilterStrength = s.filterStrength;
-    }
-    if (s.officialScreenFilterIdx != g_prevOfficialFilterIdx) {
-        constexpr int sn = (int)(sizeof(data::kOfficialScreenFilters) / sizeof(data::kOfficialScreenFilters[0]));
-        if (g_prevOfficialFilterIdx > 0 && g_prevOfficialFilterIdx < sn)
-            N::GRAPHICS::ANIMPOSTFX_STOP(data::kOfficialScreenFilters[g_prevOfficialFilterIdx].hash);
-        int idx = std::clamp(s.officialScreenFilterIdx, 0, sn - 1);
-        if (idx > 0) N::GRAPHICS::ANIMPOSTFX_PLAY(data::kOfficialScreenFilters[idx].hash, 0);
-        g_prevOfficialFilterIdx = idx;
-    }
     if (s.fpsClarityPresetIdx != g_prevFpsPresetIdx) {
         constexpr int fn = (int)(sizeof(data::kFpsClarityPresets) / sizeof(data::kFpsClarityPresets[0]));
         int idx = std::clamp(s.fpsClarityPresetIdx, 0, fn - 1);
@@ -4708,7 +3460,7 @@ void tickFeatures() {
         else { N::GRAPHICS::SET_TIMECYCLE_MODIFIER(data::kFpsClarityPresets[idx].hash); N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(1.0f); }
         g_prevFpsPresetIdx = idx;
     }
-    if (s.autoClearScreenGrade && s.timecycleFilterIdx == 0 && s.fpsClarityPresetIdx == 0) {
+    if (s.autoClearScreenGrade && s.fpsClarityPresetIdx == 0) {
         if (N::GRAPHICS::GET_TIMECYCLE_MODIFIER_INDEX() >= 0) N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
     }
     if (s.forceFirstPerson || g_prevForceFirstPerson) {
@@ -4760,8 +3512,6 @@ void tickFeatures() {
     if (s.roadWetness >= 0.0f) N::WEATHER::SET_ROAD_WETNESS(s.roadWetness);
     if (s.puddleLevel >= 0.0f) N::WEATHER::SET_PUDDLES(s.puddleLevel);
     if (s.calmOcean) N::WEATHER::SET_WATER_CALM_ZONE_ENTITY(player);
-    if (std::fabs(s.seaLevelOffset) > 0.1f) N::WEATHER::SET_SEA_LEVEL_OFFSET(s.seaLevelOffset);
-    if (s.oceanBeaufort >= 0) N::WEATHER::SET_OCEAN_BEAUFORT(s.oceanBeaufort, true);
     if (std::fabs(s.waveCalmDecay - 1.0f) > 0.05f) N::WEATHER::SET_OCEAN_WAVE_CALM_SCALER(s.waveCalmDecay);
 
     if (s.mobileRadio != g_prevMobileRadio) {
@@ -4790,15 +3540,15 @@ void tickFeatures() {
         }
     }
     g_prevInVehForRadio = inVeh;
-    if (g_prevRadioStationIdx < 0) {
-        g_prevRadioStationIdx = s.radioStationIdx;
-    } else if (s.radioStationIdx != g_prevRadioStationIdx) {
-        // Auto-tune immediately when user picks a new station from the Radio dropdown!
-        g_prevRadioStationIdx = s.radioStationIdx;
-        constexpr int rn = (int)(sizeof(data::kRadioPresets) / sizeof(data::kRadioPresets[0]));
-        const auto& rp = data::kRadioPresets[std::clamp(s.radioStationIdx, 0, rn - 1)];
-        tuneRadioFully(s, player, veh, inVeh, rp.hash);
-        pushToast(std::string("Tuned: ") + rp.label);
+    if (g_prevMetaRadioIdx < 0) {
+        g_prevMetaRadioIdx = s.metaRadioIdx;
+    } else if (s.metaRadioIdx != g_prevMetaRadioIdx && shades::sdata::isWorldReady() && !shades::sdata::radioStations().empty()) {
+        // Auto-tune immediately when user picks a new station from the 143-station Radio dropdown!
+        g_prevMetaRadioIdx = s.metaRadioIdx;
+        int rn = (int)shades::sdata::radioStations().size();
+        const auto& r = shades::sdata::radioStations()[std::clamp(s.metaRadioIdx, 0, rn - 1)];
+        tuneRadioFully(s, player, veh, inVeh, r.hash);
+        pushToast(std::string("Tuned: ") + r.displayName);
     }
     if (s.mutePoliceScanner != g_prevMutePoliceScanner) { N::AUDIO::SET_POLICE_SCANNER_ENABLED(!s.mutePoliceScanner); g_prevMutePoliceScanner = s.mutePoliceScanner; }
     if (s.persistentCarConv != g_prevPersistentCarConv) { N::AUDIO::SET_VEHICLE_CONVERSATIONS_PERSIST(s.persistentCarConv); g_prevPersistentCarConv = s.persistentCarConv; }
@@ -4810,194 +3560,12 @@ void tickFeatures() {
     if (!s.gfxHideHud && s.movieSubtitles != g_prevMovieSubtitles) { N::HUD::ENABLE_MOVIE_SUBTITLES(s.movieSubtitles); g_prevMovieSubtitles = s.movieSubtitles; }
     if (s.autoClearSpinner && N::HUD::BUSYSPINNER_IS_ON()) N::GRAPHICS::BUSYSPINNER_OFF();
 
-    // OOTB Game Blip Sprite HUD + OOTB Sprite ESP Mode (via TXD::kTxdBlip + GRAPHICS::DRAW_SPRITE_UV)
-    if (s.showLiveBlipSprite || (s.espDrawModeIdx >= 1 && (s.espPeds || s.espVehicles || s.espItems || s.espWildlife))) {
-        if (!N::TXD::HAS_STREAMED_TXD_LOADED(N::TXD::kTxdBlip)) N::TXD::REQUEST_STREAMED_TXD(N::TXD::kTxdBlip, true);
-        else {
-            N::GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER(4);
-            if (s.showLiveBlipSprite) {
-                N::GRAPHICS::DRAW_SPRITE_UV(N::TXD::kTxdBlip, N::TXD::kBlipWantedStar, 0.965f, 0.045f, 0.024f, 0.042f, 0.0f, 122, 186, 164, 235);
-            }
-        }
-    }
-
-    // ---- 8. BUILD THREAD-SAFE HUD SNAPSHOT (Slow telemetry throttled to ~2 Hz for max FPS!) ----
-    const bool menuOpenNow = g_menuOpen.load();
-    const int slowInterval = menuOpenNow ? 8 : 20;
-    if (++g_slowHudTick >= slowInterval) {
-        g_slowHudTick = 0;
-        g_slowHudCache.controllerConnected = featPad.connected || (N::PAD::GET_CONTROL_VALUE(0, 0x4D8FB4C1u) != 127 || N::PAD::GET_CONTROL_VALUE(0, 0xFDA83190u) != 127);
-        g_slowHudCache.isOutside = N::INTERIOR::IS_COLLISION_MARKED_OUTSIDE(player);
-        g_slowHudCache.clockH = N::CLOCK::GET_CLOCK_HOURS();
-        g_slowHudCache.clockM = N::CLOCK::GET_CLOCK_MINUTES();
-        g_slowHudCache.use24h = s.autoMatchUnits ? N::HUD::SHOULD_USE_24_HOUR_CLOCK() : true;
-        g_slowHudCache.useMetric = s.autoMatchUnits ? N::HUD::SHOULD_USE_METRIC_MEASUREMENTS() : true;
-        if (menuOpenNow) {
-            g_slowHudCache.wantedScore = N::PLAYER::GET_WANTED_SCORE(player);
-            g_slowHudCache.witnessesActive = N::PLAYER::ARE_WITNESSES_ACTIVE(player);
-            g_slowHudCache.windSpeed = N::WEATHER::GET_WIND_SPEED();
-            g_slowHudCache.rainLevel = N::WEATHER::GET_RAIN_LEVEL();
-            g_slowHudCache.cityDensity = N::WORLD::GET_CITY_DENSITY();
-
-            Hash stH = N::AUDIO::GET_PLAYER_RADIO_STATION();
-            g_slowHudCache.radioActive = N::AUDIO::IS_RADIO_ACTIVE();
-            g_slowHudCache.musicPlaying = N::AUDIO::AUDIO_IS_MUSIC_PLAYING();
-            g_slowHudCache.trackElapsed = N::AUDIO::GET_TRACK_ELAPSED(stH);
-            g_slowHudCache.trackDuration = N::AUDIO::GET_TRACK_DURATION(stH);
-            g_slowHudCache.trackHash = N::AUDIO::GET_RADIO_TRACK_LABEL_HASH(stH);
-            g_slowHudCache.radioStationName[0] = '\0';
-            for (const auto& rp : data::kRadioPresets) {
-                if (rp.hash == stH) { std::snprintf(g_slowHudCache.radioStationName, sizeof(g_slowHudCache.radioStationName), "%s", rp.label); break; }
-            }
-
-            g_slowHudCache.poolPeds = shades::engine::pools::getLiveCount(0);
-            g_slowHudCache.poolVehs = shades::engine::pools::getLiveCount(1);
-            g_slowHudCache.poolObjs = shades::engine::pools::getLiveCount(2);
-            g_slowHudCache.streamReqs = N::STREAMING::GET_NUMBER_OF_STREAMING_REQUESTS();
-            g_slowHudCache.nativeCount = shviGetNativeCount();
-        }
-        g_slowHudCache.poolsReady = poolsReady;
-        g_slowHudCache.scriptTicks = shviGetTickCount();
-    }
-
+    // ---- 8. BUILD THREAD-SAFE HUD SNAPSHOT, ESP & TACTICAL RADAR ----
     static HudSnapshot snap;
-    snap = g_slowHudCache;
-    snap.espItems.clear();
-    snap.radarDots.clear();
-    snap.px = pPos.x; snap.py = pPos.y; snap.pz = pPos.z;
-    snap.inVehicle = inVeh;
-    float hRad = inVeh ? N::ENTITY::GET_ENTITY_HEADING(moveEnt) : pHeadNow;
-    snap.headingDeg = std::fmod(hRad * (180.0f / kPi) + 360.0f, 360.0f);
-    if (s.showMiniHud || menuOpenNow) {
-        snap.speedMps = N::ENTITY::GET_ENTITY_SPEED(moveEnt);
-        if (inVeh) {
-            snap.vehEngHp = std::clamp(N::VEHICLE::GET_VEHICLE_ENGINE_HEALTH(veh) * 100.0f, 0.0f, 100.0f);
-            snap.vehBodyHp = std::clamp(N::VEHICLE::GET_VEHICLE_BODY_HEALTH(veh) * 100.0f, 0.0f, 100.0f);
-        } else {
-            snap.hp = N::ENTITY::GET_ENTITY_HEALTH(player);
-            snap.maxHp = N::ENTITY::GET_ENTITY_MAX_HEALTH(player);
-            snap.armour = N::PED::GET_PED_ARMOUR(player);
-            snap.stamina = N::PED::GET_PED_STAMINA(player);
-            snap.maxStamina = N::PED::GET_PED_MAX_STAMINA(player);
-        }
-    }
-
-    // Aimed Entity Inspector (uses entity_tables.h!)
-    if (s.showAimInspector) {
-        Entity aimed{};
-        if (N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && N::ENTITY::DOES_ENTITY_EXIST(aimed)) {
-            snap.hasAimedEntity = true;
-            snap.aimedModelHash = N::ENTITY::GET_ENTITY_MODEL(aimed);
-            snap.aimedType = N::ENTITY::GET_ENTITY_TYPE(aimed);
-            snap.aimedHp = N::ENTITY::GET_ENTITY_HEALTH(aimed);
-            snap.aimedMaxHp = N::ENTITY::GET_ENTITY_MAX_HEALTH(aimed);
-            snap.aimedDist = vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(aimed, true), pPos));
-            snap.aimedSpeed = N::ENTITY::GET_ENTITY_SPEED(aimed);
-            const char* nm = resolveEntityDisplayName(aimed, snap.aimedType, snap.aimedModelHash);
-            std::snprintf(snap.aimedName, sizeof(snap.aimedName), "%s", nm ? nm : "Entity");
-        }
-    }
-
-    // Proximity Keypad Check (within 25m)
-    if (s.keypadProximityHud) {
-        float bestD = 25.0f;
-        for (const auto& kp : data::kKeypads) {
-            float d = vLen(vSub({ kp.x, kp.y, kp.z, 0 }, pPos));
-            if (d < bestD) {
-                bestD = d; snap.hasNearKeypad = true; snap.nearKeypadDist = d;
-                std::snprintf(snap.nearKeypadLabel, sizeof(snap.nearKeypadLabel), "%s", kp.label);
-                std::snprintf(snap.nearKeypadCode, sizeof(snap.nearKeypadCode), "%s", kp.code);
-            }
-        }
-    }
-
-    // Tactical Radar Dots
-    if (s.showTacticalRadar) {
-        float ch = std::cos(hRad), sh = std::sin(hRad);
-        auto addDot = [&](Vec3 ep, int kind) {
-            float dx = ep.x - pPos.x, dy = ep.y - pPos.y;
-            float rx = (dx * ch + dy * sh) / 65.0f;
-            float ry = (-dx * sh + dy * ch) / 65.0f;
-            if (rx * rx + ry * ry <= 1.0f) snap.radarDots.push_back({ rx, ry, kind });
-        };
-        for (int i = 0; i < pedN && snap.radarDots.size() < 48; ++i) {
-            Ped p(g_pedBuf[i]); if (p != player && N::ENTITY::DOES_ENTITY_EXIST(p) && !N::ENTITY::IS_ENTITY_DEAD(p))
-                addDot(N::ENTITY::GET_ENTITY_COORDS(p, true), N::PED::GET_IS_ANIMAL(p) ? 2 : 0);
-        }
-        for (int i = 0; i < vehN && snap.radarDots.size() < 72; ++i) {
-            Vehicle v(g_vehBuf[i]); if (v != veh && N::ENTITY::DOES_ENTITY_EXIST(v))
-                addDot(N::ENTITY::GET_ENTITY_COORDS(v, true), 1);
-        }
-    }
-
-    // DX12 ESP Projection (normalized [0..1] screen coords scaled to DX12 viewport in shades_ui.cpp!)
-    if (s.espPeds || s.espVehicles || s.espItems || s.espWildlife) {
-        float vp[16]{};
-        if (shviGetRenderViewProj(vp)) {
-            if (s.espPeds || s.espWildlife) {
-                for (int i = 0; i < pedN && snap.espItems.size() < 64; ++i) {
-                    Ped p(g_pedBuf[i]); if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p)) continue;
-                    uint64_t mh = N::ENTITY::GET_ENTITY_MODEL(p);
-                    data::AnimalRarity rar = data::AnimalRarity::Normal;
-                    bool isAn = N::PED::GET_IS_ANIMAL(p) || (data::lookupAnimal(mh) != nullptr);
-                    if (isAn && !s.espWildlife) continue;
-                    if (!isAn && !s.espPeds) continue;
-                    Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(p, true);
-                    float d = vLen(vSub(ep, pPos)); if (d > s.espMaxDist) continue;
-                    float nx = 0, ny = 0;
-                    if (worldToScreenNorm(vp, ep, nx, ny)) {
-                        EspItem ei; ei.sx = nx; ei.sy = ny; ei.dist = d;
-                        const char* nm = resolveEntityDisplayName(p, 1, mh, &rar);
-                        ei.kind = isAn ? (rar != data::AnimalRarity::Normal ? 3 : 2) : 0;
-                        if (rar == data::AnimalRarity::Legendary) std::snprintf(ei.label, sizeof(ei.label), "[LEG] %s", nm ? nm : "Animal");
-                        else if (rar == data::AnimalRarity::Mutated) std::snprintf(ei.label, sizeof(ei.label), "[MUT] %s", nm ? nm : "Animal");
-                        else std::snprintf(ei.label, sizeof(ei.label), "%s", nm ? nm : "NPC");
-                        snap.espItems.push_back(ei);
-                        if (s.espDrawModeIdx >= 1 && N::TXD::HAS_STREAMED_TXD_LOADED(N::TXD::kTxdBlip)) {
-                            uint32_t tex = isAn ? N::TXD::kBlipTarget : N::TXD::kBlipHeart;
-                            int cr = (ei.kind == 3) ? 255 : (isAn ? 80 : 122), cg = (ei.kind == 3) ? 210 : (isAn ? 220 : 186), cb = (ei.kind == 3) ? 40 : 164;
-                            N::GRAPHICS::DRAW_SPRITE_UV(N::TXD::kTxdBlip, tex, nx, ny, 0.012f, 0.021f, 0.0f, cr, cg, cb, 220);
-                        }
-                    }
-                }
-            }
-            if (s.espVehicles) {
-                for (int i = 0; i < vehN && snap.espItems.size() < 96; ++i) {
-                    Vehicle v(g_vehBuf[i]); if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
-                    Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(v, true);
-                    float d = vLen(vSub(ep, pPos)); if (d > s.espMaxDist) continue;
-                    float nx = 0, ny = 0;
-                    if (worldToScreenNorm(vp, ep, nx, ny)) {
-                        EspItem ei; ei.sx = nx; ei.sy = ny; ei.dist = d; ei.kind = 1;
-                        const char* nm = resolveEntityDisplayName(v, 2, N::ENTITY::GET_ENTITY_MODEL(v));
-                        std::snprintf(ei.label, sizeof(ei.label), "%s", nm ? nm : "Vehicle");
-                        snap.espItems.push_back(ei);
-                        if (s.espDrawModeIdx >= 1 && N::TXD::HAS_STREAMED_TXD_LOADED(N::TXD::kTxdBlip)) {
-                            N::GRAPHICS::DRAW_SPRITE_UV(N::TXD::kTxdBlip, N::TXD::kBlipCar, nx, ny, 0.013f, 0.022f, 0.0f, 56, 189, 248, 220);
-                        }
-                    }
-                }
-            }
-            if (s.espItems) {
-                for (int i = 0; i < objN && snap.espItems.size() < 120; ++i) {
-                    Object o(g_objBuf[i]); if (!N::ENTITY::DOES_ENTITY_EXIST(o) || N::ENTITY::IS_ENTITY_FULLY_LOOTED(o)) continue;
-                    const char* nm = data::lookupLootByModel(N::ENTITY::GET_ENTITY_MODEL(o));
-                    if (s.espNamedLootOnly && !nm) continue;
-                    Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(o, false);
-                    float d = vLen(vSub(ep, pPos)); if (d > std::min(80.0f, s.espMaxDist)) continue;
-                    float nx = 0, ny = 0;
-                    if (worldToScreenNorm(vp, ep, nx, ny)) {
-                        EspItem ei; ei.sx = nx; ei.sy = ny; ei.dist = d; ei.kind = 4;
-                        std::snprintf(ei.label, sizeof(ei.label), "%s", nm ? nm : "Item");
-                        snap.espItems.push_back(ei);
-                        if (s.espDrawModeIdx >= 1 && N::TXD::HAS_STREAMED_TXD_LOADED(N::TXD::kTxdBlip)) {
-                            N::GRAPHICS::DRAW_SPRITE_UV(N::TXD::kTxdBlip, N::TXD::kBlipChest, nx, ny, 0.012f, 0.021f, 0.0f, 250, 204, 21, 220);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    esp_hud::buildHudSnapshot(s, snap, player, veh, moveEnt, inVeh, pPos, pHeadNow,
+                              featPad.connected, poolsReady, g_pedBuf, pedN, g_vehBuf, vehN, g_objBuf, objN);
+    chopshop::tick(veh, inVeh, snap);
+    zombie_chaos::tick(s, snap, player, veh, moveEnt, pPos, ft, g_simTime, g_pedBuf, pedN, g_vehBuf, vehN);
 
     // ---- Phase 2..7 Submodules (Individually SEH-isolated by Crash Shield!) ----
     using CS = shades::engine::crash_shield::Slot;
@@ -5111,13 +3679,6 @@ void tickFeatures() {
                               (s.sceneEditAttachCol != prevAttachCol) ||
                               hadBpDrag || hadSceneVpClick || hadSceneDrag;
 
-    // ---- Phase 7: Arthur Morgan & Horse (Experimental) ----
-    static bool s_arthurInitDone = false;
-    if (!s_arthurInitDone) { arthur::initDefaults(); s_arthurInitDone = true; }
-    shades::engine::crash_shield::runSlot(CS::Arthur, [&]() {
-        arthur::tick(s, snap, player, veh, pPos, pHeadDeg);
-    });
-
     auto t1 = std::chrono::steady_clock::now();
     snap.scriptTickMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
 
@@ -5131,7 +3692,7 @@ void tickFeatures() {
     // Instant Live Body & Relationship Sync + Auto-Save (staggered ~1.25s after boot so ScriptCtx never fires on Tick #1!)
     static int s_bodyBootDelay = 0;
     if (s_bodyBootDelay < 75) ++s_bodyBootDelay;
-    if (!arthur::isMorphedAsHorse() && s_bodyBootDelay >= 75) {
+    if (s_bodyBootDelay >= 75) {
         if (!g_bodySynced || g_bodyLastPedLo != player.lo) {
             g_bodyLastPedLo = player.lo;
             if (!g_bodySynced) {
@@ -5223,9 +3784,6 @@ void tickFeatures() {
         }
     }
     std::snprintf(snap.bodyStatsReadout, sizeof(snap.bodyStatsReadout), "%s", g_bodyReadoutCache);
-    std::snprintf(snap.chopshopStatus, sizeof(snap.chopshopStatus), "%s", g_chopshopStatusCache);
-    std::snprintf(snap.chaosEventLabel, sizeof(snap.chaosEventLabel), "%s", g_chaosEventCache);
-    std::snprintf(snap.zombieStatus, sizeof(snap.zombieStatus), "%s", g_zombieStatusCache);
 
     // ---- Shades v2.0 Subsystems (each SEH-isolated in its own CrashShield slot, lazy catalog starts after 35-frame warmup!) ----
     static int s_v2CatalogDelay = 0;
@@ -5263,7 +3821,6 @@ void tickFeatures() {
         g_state.ptfxBodyAura = s.ptfxBodyAura;
         g_state.ptfxWheelTrails = s.ptfxWheelTrails;
         g_state.ptfxGhostRider = s.ptfxGhostRider;
-        g_state.targetCashAmount = s.targetCashAmount;
         g_state.charSwapIdx = s.charSwapIdx;
         g_state.freeCamEnabled = s.freeCamEnabled;
         g_state.engineTweaks = s.engineTweaks;
@@ -5271,7 +3828,6 @@ void tickFeatures() {
         if (hasActions) {
             g_state.savedSlots = s.savedSlots;
             g_state.wantedLevel = s.wantedLevel;
-            g_state.weatherPresetIdx = s.weatherPresetIdx;
             g_state.clockHour = s.clockHour;
             g_state.clockMinute = s.clockMinute;
             g_state.menuPosX = s.menuPosX;
@@ -5434,31 +3990,21 @@ void tickFeatures() {
         }
     }
 
-    if (g_configSavePending.exchange(false, std::memory_order_acq_rel)) {
-        saveConfigIni(false);
-    }
+    pollPendingConfigSave();
 }
 
 void shutdownRestore() {
-    if (g_configSavePending.exchange(false, std::memory_order_acq_rel)) {
-        saveConfigIni(false);
-    }
+    pollPendingConfigSave();
     // Always join background loader threads FIRST so FreeLibrary never unmaps live thread code!
     catalog::shutdown();
     sdata::shutdown();
-    clearAllSpawnedZombies();
-    if (g_prevZombieAtmo) {
-        N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(false);
-        N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
-        g_prevZombieAtmo = false;
-    }
+    zombie_chaos::shutdown();
     telemetry::shutdown();
     meta_tuning::shutdown();
     vehicle_customs_v2::shutdown();
     world_missions::shutdown();
     wardrobe_morphs::shutdown();
     inventory_armory::shutdown();
-    arthur::shutdown();
     scene_creator::shutdown();
     combat_veh_tweaks::shutdown();
     charswap_econ::shutdown();
@@ -5477,8 +4023,7 @@ void shutdownRestore() {
     if (g_prevChams) { N::GRAPHICS::DISABLE_ENTITYMASK(); N::GRAPHICS::SET_ENTITY_MASK_ENABLED(false); }
     if (g_prevGhostHw) N::WORLD::ENABLE_AMBIENT_ROAD_POPULATION();
     if (g_prevFocusFx) { N::GRAPHICS::ANIMPOSTFX_STOP(0xC9B1AD37u); g_prevFocusFx = false; }
-    if (g_prevTimecycleIdx > 0 || g_prevFpsPresetIdx > 0) { N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER(); g_prevTimecycleIdx = 0; g_prevFpsPresetIdx = 0; }
-    if (g_prevOfficialFilterIdx > 0) { N::GRAPHICS::ANIMPOSTFX_STOP_ALL(); g_prevOfficialFilterIdx = 0; }
+    if (g_prevFpsPresetIdx > 0) { N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER(); g_prevFpsPresetIdx = 0; }
     if (g_activeEmoteDict) { N::STREAMING::REMOVE_ANIM_DICT(g_activeEmoteDict); g_activeEmoteDict = 0; }
     if (g_activeFacialDict) { N::STREAMING::REMOVE_ANIM_DICT(g_activeFacialDict); g_activeFacialDict = 0; }
     if (g_activeMusicCueHash) { N::AUDIO::CANCEL_MUSIC_EVENT(g_activeMusicCueHash); g_activeMusicCueHash = 0; }
