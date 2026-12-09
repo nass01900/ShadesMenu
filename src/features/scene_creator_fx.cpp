@@ -1,4 +1,6 @@
 #include "features/scene_creator_fx.h"
+#include "features/scene_water.h"
+#include "engine/feature_guard.h"
 #include "features/shades_features.h"
 #include "features/spawner_fx.h"
 #include "features/ptfx_spooner_fx.h"
@@ -10,7 +12,14 @@
 #include "engine/math_utils.h"
 #include "engine/rage_engine.h"
 #include "engine/world_pools.h"
+#include "engine/scene_log.h"
+#include "data/action_names.h"
 #include "natives.h"
+#include "engine/native_firewall.h"
+#include "engine/sig_scan.h"
+#include "data/anim_library.h"
+#include "features/sequencer_fx.h"
+#include "features/sequencer_bridge.h"
 #include "data/extra_natives.h"
 #include "data/gta6_tables.h"
 #include "data/leonida_extracted.h"
@@ -25,6 +34,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +43,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace shvi;
@@ -116,9 +128,229 @@ const std::vector<const char*>& camBookmarkLabels() {
     return kList;
 }
 
+// Scene Look presets: weather + time of day (clock is frozen so the look holds while you shoot)
+// ---- Scene FX volumes (BETA) ----
+struct FogPreset { const char* label; uint32_t asset; uint32_t effect; };
+static const FogPreset kFogPresets[] = {   // vi-data ptfx.json (asset / effect joaat)
+    { "Fog Volume",        0xF47D1448u, 0xCD4EA306u },
+    { "Fog Area (wide)",   0xF47D1448u, 0x952FB2A0u },
+    { "Arson Smoke Fog",   0xF47D1448u, 0xD5EA2F32u },
+    { "Fog Machine",       0x14624A63u, 0x10C3C940u },
+    { "Cooler Fog",        0x14624A63u, 0xE40C0E32u },
+    { "Club Fog Machine",  0xA476F11Du, 0x0B83B32Bu },
+    { "Ghost Haze",        0x76B61201u, 0xCFB005F5u },
+    { "Freezer Fog",       0x8AE84E0Du, 0x43992FE3u },
+    { "Shower Steam",      0xB80BC271u, 0x5D233E69u },
+    { "Steam Vent",        0xB7B61ED2u, 0x343DE174u },
+    { "Big Steam Vent",    0xB7B61ED2u, 0x952FAB5Fu },
+    { "Jacuzzi Steam",     0x3545F7DDu, 0x08979AD9u },
+    // ---- Water FX kit: looped water emitters (vi-data ptfx.json, all num_loops = -1). They share the
+    //      looped-volume runtime with fog (fxType 2); the preset index tells the family apart. Effects only:
+    //      none of these create swimmable water.
+    { "Fountain Jet",          0xB7B61ED2u, 0xCD96C2DFu },   // ent_core_amb / ent_amb_fountain_jet
+    { "Fountain Jet (Low)",    0xB7B61ED2u, 0xADA9D90Du },   // ent_amb_fountain_jet_low
+    { "Fountain Jet (Thin)",   0xB7B61ED2u, 0xE667B3B2u },   // ent_amb_fountain_jet_thin
+    { "Fountain Shower",       0xB7B61ED2u, 0xDB03A483u },   // ent_amb_fountain_shower
+    { "Fountain Splash",       0xB7B61ED2u, 0x07B78DAEu },   // ent_amb_fountain_splash
+    { "Fountain Spout",        0xB7B61ED2u, 0xEF98E9EBu },   // ent_amb_fountain_spout
+    { "Fountain Ring",         0xB7B61ED2u, 0x507C6B2Bu },   // ent_amb_fountain_ring
+    { "Jumping Jets",          0xB7B61ED2u, 0xAD780FEEu },   // ent_amb_fountain_jumping
+    { "Fountain Overflow",     0xB7B61ED2u, 0x50C26653u },   // ent_amb_fountain_overflow
+    { "Splash Pad Jet",        0xB7B61ED2u, 0x2CE07EEBu },   // ent_amb_fountain_jet_splash_pad
+    { "Lawn Sprinkler 360",    0xB7B61ED2u, 0x9E18FA7Bu },   // ent_amb_fountain_sprinkler_lawn_360
+    { "Pond Sprinkler",        0xB7B61ED2u, 0xEC44D473u },   // ent_amb_fountain_sprinkler_pond_radial
+    { "Waterfall (Small)",     0xB7B61ED2u, 0x7581BCE0u },   // ent_amb_liq_wtr_waterfall_sml
+    { "Waterfall (Medium)",    0xB7B61ED2u, 0x61AD9A04u },   // ent_amb_liq_wtr_waterfall_med
+    { "Waterfall (Large)",     0xB7B61ED2u, 0x6B61E48Bu },   // ent_amb_liq_wtr_waterfall_lrg
+    { "Waterfall Splash Base", 0xB7B61ED2u, 0xB4CFC3F4u },   // ent_amb_liq_wtr_splash_waterfall_base
+    { "River Whitewater",      0xB7B61ED2u, 0x27A555D0u },   // ent_amb_river_whitewater
+    { "Jacuzzi Bubbles",       0xB7B61ED2u, 0xF524BDF1u },   // ent_amb_water_jacuzzi
+    { "Shower Stream",         0x65E674A1u, 0x0F651096u },   // scr_water / scr_liquid_water_shower
+    { "Fire Hydrant Burst",    0x65E674A1u, 0xDB2E1F57u },   // scr_water / scr_water_fire_hydrant
+    { "Garden Hose Spray",     0x8D760D66u, 0x455ECD6Eu },   // anm_liquid / anm_liquid_spray_hose
+    { "Shore Wave Crest",      0x48F634ADu, 0xBFC9352Du },   // ent_core / ent_wtr_shorewave_crest
+    { "Shore Wave Wash",       0x48F634ADu, 0x6B2D58E5u },   // ent_core / ent_wtr_shorewave_wash
+};
+constexpr int kFogPresetCount    = 12;   // fog-only entries (Fog tiles / Fog Preset dropdown)
+constexpr int kLoopFxPresetCount = (int)(sizeof(kFogPresets) / sizeof(kFogPresets[0]));   // fog + water
+constexpr int kWaterFxFirst      = kFogPresetCount;
+constexpr int kWaterFxCount      = kLoopFxPresetCount - kFogPresetCount;
+static_assert(kWaterFxCount > 0, "water emitters follow the fog presets");
+static bool isWaterFxPreset(int preset) { return preset >= kWaterFxFirst && preset < kLoopFxPresetCount; }
+static const char* loopFxPrefix(int preset) { return isWaterFxPreset(preset) ? "Water: " : "Fog: "; }
+
+// Water FX kit props (vi-data objects.json, all in levels.rpf). Spawned like any 26k prop.
+struct WaterProp { const char* label; const char* model; const char* sub; };
+static const WaterProp kWaterProps[] = {
+    { "Garden Fountain",          "prop_am_garden_fountain_01a",              "Prop: tiered garden fountain" },
+    { "Garden Jet Fountain",      "prop_am_garden_jet_fountain_01a",          "Prop: ground jet nozzle (add a Fountain Jet)" },
+    { "Fountain Ripple Surface",  "prefab_am_anim_water_fountain_ripples_01", "Prop: animated water surface disc" },
+    { "Bird Bath",                "prop_am_birdbath_01a",                     "Prop: stone bird bath" },
+    { "Hot Tub",                  "prefab_am_garden_hottub_01a",              "Prop: garden hot tub" },
+    { "Hot Tub (Large)",          "prefab_am_garden_hottub_02a",              "Prop: garden hot tub" },
+    { "Water Tub",                "prop_am_tub_plastic_water_01a",            "Prop: plastic tub with water" },
+    { "Water Tub (Small)",        "prop_am_tub_plastic_water_01b",            "Prop: plastic tub with water" },
+    { "Drinking Fountain (Wall)", "prop_am_water_fountain_02a",               "Prop: wall drinking fountain" },
+    { "Drinking Fountain (Post)", "prop_am_water_fountain_04a",               "Prop: post drinking fountain" },
+    { "Drinking Fountain (Twin)", "prop_am_water_fountain_05a",               "Prop: twin drinking fountain" },
+    { "Lawn Sprinkler",           "prop_am_garden_sprinkler_01a",             "Prop: sprinkler (add Lawn Sprinkler 360)" },
+};
+constexpr int kWaterPropCount = (int)(sizeof(kWaterProps) / sizeof(kWaterProps[0]));
+
+static constexpr uint32_t waterJoaat(const char* s) {
+    uint32_t h = 0;
+    for (; *s; ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        h += static_cast<uint8_t>(c); h += h << 10; h ^= h >> 6;
+    }
+    h += h << 3; h ^= h >> 11; h += h << 15;
+    return h;
+}
+
+int waterKitCount() { return kWaterPropCount + kWaterFxCount; }
+bool waterKitIsEmitter(int idx) { return idx >= kWaterPropCount; }
+const char* waterKitLabel(int idx) {
+    idx = std::clamp(idx, 0, waterKitCount() - 1);
+    return idx < kWaterPropCount ? kWaterProps[idx].label : kFogPresets[kWaterFxFirst + (idx - kWaterPropCount)].label;
+}
+const char* waterKitSubLabel(int idx) {
+    idx = std::clamp(idx, 0, waterKitCount() - 1);
+    return idx < kWaterPropCount ? kWaterProps[idx].sub : "Looped water FX (effect only)";
+}
+int waterEmitterCount() { return kWaterFxCount; }
+const char* waterEmitterLabel(int e) { return kFogPresets[kWaterFxFirst + std::clamp(e, 0, kWaterFxCount - 1)].label; }
+
+struct LightPreset { const char* label; float r, g, b; float range; float intensity; };
+static const LightPreset kLightPresets[] = {
+    { "Warm White (Tungsten)", 1.00f, 0.78f, 0.52f,  8.0f, 4.0f },
+    { "Neutral White",         1.00f, 0.95f, 0.88f,  8.0f, 4.0f },
+    { "Cool Daylight",         0.80f, 0.90f, 1.00f, 10.0f, 4.0f },
+    { "Candle / Fire",         1.00f, 0.55f, 0.20f,  5.0f, 3.0f },
+    { "Sodium Street Lamp",    1.00f, 0.62f, 0.25f, 14.0f, 5.0f },
+    { "Moonlight Blue",        0.45f, 0.60f, 1.00f, 18.0f, 2.5f },
+    { "Neon Pink",             1.00f, 0.20f, 0.70f,  7.0f, 6.0f },
+    { "Neon Cyan",             0.15f, 0.95f, 1.00f,  7.0f, 6.0f },
+    { "Club Purple",           0.60f, 0.25f, 1.00f,  9.0f, 6.0f },
+    { "Police Red",            1.00f, 0.08f, 0.08f,  9.0f, 8.0f },
+    { "Police Blue",           0.10f, 0.25f, 1.00f,  9.0f, 8.0f },
+    { "Toxic Green",           0.35f, 1.00f, 0.25f,  7.0f, 5.0f },
+};
+constexpr int kLightPresetCount = (int)(sizeof(kLightPresets) / sizeof(kLightPresets[0]));
+
+constexpr int kMaxSceneLights  = 24;   // placed
+constexpr int kMaxDrawnLights  = 16;   // drawn per frame (nearest first)
+constexpr int kMaxSceneFog     = 24;   // looped volumes placed (fog + water emitters)
+constexpr int kMaxLiveFog      = 10;   // looped effects alive at once (nearest first)
+constexpr int kMaxScenePpZones = 8;
+
+int fxPresetCount(int fxType) {
+    return fxType == 1 ? kLightPresetCount : (fxType == 2 ? kFogPresetCount : 0);
+}
+const char* fxPresetLabel(int fxType, int idx) {
+    if (fxType == 1) return kLightPresets[std::clamp(idx, 0, kLightPresetCount - 1)].label;
+    if (fxType == 2) return kFogPresets[std::clamp(idx, 0, kFogPresetCount - 1)].label;
+    return "";
+}
+
+struct EnvPreset { const char* label; const char* weather; int hour; int minute; };
+static const EnvPreset kEnvPresets[] = {
+    { "Pick a look...",            nullptr,             -1,  0 },
+    { "Golden Hour (clear)",       "AM_Clear",          19, 10 },
+    { "Hazy Sunset",               "AM_Haze",           18, 45 },
+    { "Blue Hour Dawn",            "AM_Clear_cool",      5, 45 },
+    { "Bright Noon",               "AM_Sunny",          12,  0 },
+    { "Overcast Day",              "AM_Overcast",       13, 30 },
+    { "Rainy Afternoon",           "AM_Rain",           15, 30 },
+    { "Foggy Morning",             "AM_VeryFoggy",       6, 30 },
+    { "Clear Neon Night",          "AM_Clear",          23, 30 },
+    { "Thunderstorm Night",        "AM_Thunder_Storm",  22,  0 },
+    { "Tropical Storm",            "AM_Tropical_Storm", 16,  0 },
+    { "Hurricane",                 "AM_Hurricane",      17,  0 },
+};
+const std::vector<std::string>& envPresetLabels() {
+    static const std::vector<std::string> kList = [] {
+        std::vector<std::string> v;
+        for (const auto& p : kEnvPresets) v.emplace_back(p.label);
+        return v;
+    }();
+    return kList;
+}
+
 namespace {
 
 using namespace shades::math;
+namespace SL = shades::engine::scene_log;
+
+// ============================================================================
+// Scene Safe Mode: gate every DIRECT engine call (raw memory writes / calls into
+// game functions by address) made by the Scene Editor. Natives are unaffected.
+// When OFF, each call still leaves a breadcrumb so crash reports show the last one.
+// ============================================================================
+static std::atomic<bool> g_sceneSafeMode{ true };
+
+static bool sceneEngineBlocked(const char* fnName) {
+    if (!g_sceneSafeMode.load(std::memory_order_relaxed)) {
+        SL::crumb(fnName);
+        return false;
+    }
+    static const char* s_reported[48]{};
+    static int s_reportedN = 0;
+    for (int i = 0; i < s_reportedN; ++i) if (s_reported[i] == fnName) return true;
+    if (s_reportedN < 48) s_reported[s_reportedN++] = fnName;
+    SL::event("SAFE-MODE", "blocked direct engine call %s (turn Scene Safe Mode OFF to allow it)", fnName);
+    return true;
+}
+
+#define SCENE_ENGINE_FWD(fn)                                                            \
+    template <class... A>                                                               \
+    inline auto fn(A&&... a) -> decltype(E::rage::fn(std::forward<A>(a)...)) {          \
+        using R = decltype(E::rage::fn(std::forward<A>(a)...));                         \
+        if (sceneEngineBlocked(#fn)) return R();                                        \
+        return E::rage::fn(std::forward<A>(a)...);                                      \
+    }
+
+namespace SR {
+// Scaling stays available in Safe Mode: none of the playtest crashes involved it, and it is SEH-guarded
+// inside rage_engine. Only a breadcrumb so a future crash report shows if a resize was just applied.
+template <class... A>
+inline bool setEntityScaleNative(A&&... a) {
+    SL::crumb("scale.apply");
+    return E::rage::setEntityScaleNative(std::forward<A>(a)...);
+}
+SCENE_ENGINE_FWD(inspectEntityCapabilities)
+SCENE_ENGINE_FWD(probePedSpeechEntity)
+SCENE_ENGINE_FWD(pedCleanDamage)
+SCENE_ENGINE_FWD(pedReplenishSilent)
+SCENE_ENGINE_FWD(vehSetLiveryByte)
+SCENE_ENGINE_FWD(vehSetPrimaryRgb)
+SCENE_ENGINE_FWD(vehSetSecondaryRgb)
+SCENE_ENGINE_FWD(vehSetNeonChannels)
+SCENE_ENGINE_FWD(vehSetNeonRgb)
+SCENE_ENGINE_FWD(streamAndApplyMetapedItem)
+SCENE_ENGINE_FWD(invEquipCarryBag)
+SCENE_ENGINE_FWD(setPedBodyMorph)
+SCENE_ENGINE_FWD(applyPedBodyMorphs)
+SCENE_ENGINE_FWD(setPedMovementStyle)
+SCENE_ENGINE_FWD(resetPedMovementStyle)
+SCENE_ENGINE_FWD(playAnimalVocalization)
+} // namespace SR
+#undef SCENE_ENGINE_FWD
+
+static const char* kindTag(int kind) {
+    switch (kind) {
+        case 0: return "VEH";
+        case 1: return "NPC";
+        case 2: return "ANIMAL";
+        case 3: return "PROP";
+        case 4: return "FX";
+        default: return "?";
+    }
+}
+
+// Sets the script-thread phase shown in crash reports (string literals only).
+// Phase only (no breadcrumb): 20 phases per tick flushed the useful history out of the 128-entry ring.
+#define SCENE_PHASE(name) SL::setPhase(SL::Role::Script, name)
 
 // ---- Scene Entity Record ----
 struct SceneItem {
@@ -145,12 +377,25 @@ struct SceneItem {
     int         driveVehUid = 0; // optional vehicle uid for Drive role
     bool        animPending = false;
     int         animWaitTicks = 0;
+    // Animation Library pick (overrides the emote preset when libDict is set)
+    std::string libDict;
+    std::string libClip;
+    bool        libLoop = true;
 
     // PTFX Emitter properties (kind == 4)
     int         fxPresetIdx = 0;
     float       fxScale = 1.5f;
     float       fxPulseSec = 0.65f;
     float       fxAccum = 0.0f;
+    // BETA FX subtypes (kind == 4): 0 = Pyro emitter, 1 = Point light, 2 = Fog volume, 3 = Post-process zone
+    int         fxType = 0;
+    float       fxColor[3] = { 1.0f, 0.85f, 0.65f };
+    float       fxRange = 8.0f;          // light range (m)
+    float       fxIntensity = 4.0f;      // light intensity
+    Vec3        fxExtent{ 8.0f, 8.0f, 4.0f, 0.0f };   // PP zone half size (m)
+    float       fxFeather = 3.0f;        // PP zone edge blend (m)
+    float       fxStrength = 1.0f;       // PP zone strength / fog opacity
+    uint32_t    fxTcHash = 0;            // PP zone timecycle modifier
 
     // Scene Studio 2.0 / 2.3: Blueprint Mode Parent/Child Attachment Hierarchy & Native Entity Resizer
     int         parentUid = 0;
@@ -166,6 +411,8 @@ struct SceneItem {
 
     // Scene Studio 2.2: Scanned Per-Asset Material, Visual, Physics & Fragment state
     bool        fragBroken = false;     // Guard: never write fwEntity::SetMatrix scale on shattered fragInst!
+    bool        scaleHeld = false;      // Resized vehicle with someone inside: scale parked at 1.0 until empty
+    bool        scaleDoorLock = false;  // We locked this resized vehicle's doors (nobody may climb in)
     bool        visible = true;
     bool        collision = true;
     bool        dynamicPhys = false;
@@ -183,6 +430,10 @@ struct SceneItem {
     int         vehPaintIdx = 0;
     int         vehSecIdx = 0;
     int         vehNeonIdx = 1;
+
+    // True for world entities adopted from under the crosshair. The game (or a story script) owns these:
+    // we must NEVER delete them — on delete/clear/unload they are released back to the world instead.
+    bool        adopted = false;
 };
 
 struct TransformUndoEntry {
@@ -252,6 +503,8 @@ static float g_reticleDist = 14.0f;
 
 // Outliner sync state
 static int   g_lastSelectedUid = -1;
+static bool  g_seqResyncSel = false;   // Sequencer moved the selected item -> refresh Details sliders (throttled)
+static int   g_seqResyncDiv = 0;
 static float g_lastEditOffX = 0.0f, g_lastEditOffY = 0.0f, g_lastEditOffZ = 0.0f;
 static float g_lastEditPitch = 0.0f, g_lastEditRoll = 0.0f, g_lastEditYaw = 0.0f;
 static bool  g_lastEditFrozen = true, g_lastEditInvinc = false;
@@ -265,12 +518,63 @@ static std::vector<uint32_t> g_sceneVehPartHashes;
 static std::vector<int>      g_sceneVehLookIndices;
 static int                   g_sceneVehScannedUid = -1;
 static int   g_lastEditFxPreset = 0;
+// BETA FX volumes: last Details values seen for the selected light / fog / PP zone (edits are applied on change)
+struct FxEditSnap {
+    float r = 0, g = 0, b = 0, range = 0, intensity = 0, ex = 0, ey = 0, ez = 0, feather = 0, strength = 0, scale = 0;
+    int   tcIdx = 0, fogIdx = 0;
+    bool operator!=(const FxEditSnap& o) const {
+        auto ne = [](float a, float b2) { return std::fabs(a - b2) > 0.0005f; };
+        return ne(r, o.r) || ne(g, o.g) || ne(b, o.b) || ne(range, o.range) || ne(intensity, o.intensity) ||
+               ne(ex, o.ex) || ne(ey, o.ey) || ne(ez, o.ez) || ne(feather, o.feather) || ne(strength, o.strength) ||
+               ne(scale, o.scale) || tcIdx != o.tcIdx || fogIdx != o.fogIdx;
+    }
+};
+static FxEditSnap g_lastFxEdit;
+static FxEditSnap captureFxEdit(const ShadesState& s) {
+    FxEditSnap f;
+    f.r = s.sceneEditFxR; f.g = s.sceneEditFxG; f.b = s.sceneEditFxB;
+    f.range = s.sceneEditFxRange; f.intensity = s.sceneEditFxIntensity;
+    f.ex = s.sceneEditFxExtX; f.ey = s.sceneEditFxExtY; f.ez = s.sceneEditFxExtZ;
+    f.feather = s.sceneEditFxFeather; f.strength = s.sceneEditFxStrength; f.scale = s.sceneEditFxScale;
+    f.tcIdx = s.sceneEditFxTcIdx; f.fogIdx = s.sceneEditFxFogIdx;
+    return f;
+}
 static float g_lastEditFxScale = 2.0f, g_lastEditFxPulse = 0.65f;
 static int   g_idleCamTickDiv = 0;
 static Vec3  g_lastQuickPlacePos{};
 static int   g_quickPlaceStackIdx = 0;
 static int   g_scenarioCooldownTicks = 0;
-static int   g_speakCooldownTicks = 0;
+// Deferred scenario start for "Apply Scenario": CLEAR_PED_TASKS_IMMEDIATELY now, TASK_START a few ticks
+// later. Clearing and starting in the same frame lets the game's AI worker threads run the new task against
+// the half-destroyed old one (2026-12-08 playtest: worker-thread NULL read at GAME+0x52E2B60 during the
+// scenario scanner, which did exactly that 160 times in a row).
+struct PendingScenario {
+    bool      active     = false;
+    int       uid        = -1;
+    uint32_t  scHash     = 0;
+    int       gapTicks   = 0;
+    ULONGLONG notBefore  = 0;
+};
+static PendingScenario g_pendingScen;
+constexpr int       kTaskGapTicks = 7;     // ticks between CLEAR and the next TASK_START (1 more than the firewall needs)
+constexpr ULONGLONG kTaskGapMs    = 140;   // and at least this long
+
+// Paced "Speak Now" request. GTA VI's ambient-speech system hands the wave slot back to the audio thread
+// asynchronously after STOP_CURRENT_PLAYING_AMBIENT_SPEECH; calling PLAY again in the same frame (what the
+// old code did, up to 4 times) could wedge the game's main thread inside the native (2026-12-08 playtest:
+// 30s freeze -> game watchdog kill). Now: STOP on press, wait a few ticks, then PLAY once per request.
+struct PendingSpeak {
+    bool      active     = false;
+    int       uid        = -1;
+    int       bankIdx    = 0;
+    int       styleIdx   = 0;
+    int       takeReq    = 0;
+    int       drainTicks = 0;
+    ULONGLONG notBefore  = 0;
+};
+static PendingSpeak g_speak;
+static ULONGLONG    g_lastSpeakDoneMs = 0;
+static int          g_speakFailStreak = 0;     // consecutive failed PLAY requests (any line)
 static std::unordered_map<uint32_t, std::vector<int>> g_npcVoiceCache; // hash32 -> verified working kAmbientSpeechLines indices
 
 // ---- Per-Asset Capability Scanner Cache (cached per model hash32 -> 0 per-frame overhead!) ----
@@ -283,6 +587,9 @@ static std::unordered_map<uint32_t, CachedAssetCaps> g_assetCapCache;
 
 // ---- Per-Actor Scenario Compatibility Scanner (paced async probe, cached per ped hash32!) ----
 static std::unordered_map<uint32_t, std::vector<int>> g_actorScenCache; // hash32 -> verified meta_tuning scenario indices
+// hash32 -> every scenario index already tried on that model (hit or miss). Re-scans skip these, so scanning
+// the same model again is instant instead of force-starting 160 scenarios again (each start is a freeze risk).
+static std::unordered_map<uint32_t, std::unordered_set<int>> g_actorScenTested;
 static std::vector<int> g_actorScenUiMap; // Maps g_actorScenarioLabels[uiIdx] -> meta_tuning::g_scenarioLabels[realIdx]
 static uint32_t    g_lastScenListHash = 0xFFFFFFFFu;
 static size_t      g_lastScenListValidCnt = 0;
@@ -298,12 +605,18 @@ struct ScenarioScanJob {
     bool             wasFrozen = false;
     std::vector<int> candidates;
     int              curPos = 0;
-    int              waitTicks = 0; // 0 = start next candidate, >0 = wait for RAGE to engage then verify
+    int              waitTicks = 0; // >0 while a candidate is engaging (verify when it reaches 0)
+    int              gapTicks  = 0; // >0 after a CLEAR: the AI worker threads are still tearing the old task down
+    ULONGLONG        nextAt    = 0; // and never faster than this (frame-rate independent)
     uint32_t         activeScHash = 0;
     int              activeRealIdx = -1;
     std::vector<int> found;
+    int              skippedBlack = 0; // candidates skipped because they froze/crashed the game before
+    bool             exiting = false;   // soft CLEAR_PED_TASKS issued, waiting for the ped to leave the scenario
+    ULONGLONG        exitDeadline = 0;
 };
 static ScenarioScanJob g_scenScan;
+static std::vector<int> g_scenScanQueue;   // actor uids waiting for their scan (one scan runs at a time)
 
 struct VehPaintSwatch { const char* name; uint8_t r, g, b; };
 static constexpr VehPaintSwatch kSceneVehPaints[16] = {
@@ -581,7 +894,13 @@ static const CachedAssetCaps& scanAndCacheAssetCaps(const SceneItem& it, bool fo
     int vehModCnt = 0, vehLookCnt = 0;
     uint32_t mpType = 0u;
     if (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent)) {
-        E::rage::inspectEntityCapabilities(it.ent, rc);
+        SL::event("ASSET-SCAN", "%s '%s' hash=0x%08X%s", kindTag(it.kind), it.label.c_str(), it.hash32,
+            g_sceneSafeMode.load() ? " (safe mode: native-only capabilities)" : "");
+        if (!SR::inspectEntityCapabilities(it.ent, rc) && g_sceneSafeMode.load()) {
+            // Safe Mode: no engine introspection — assume the basic native-driven capabilities.
+            rc.hasDrawData = true;
+            rc.hasPhysics  = (it.kind == 0 || it.kind == 3);
+        }
         if (rc.hasDrawData) {
             c.capMask |= (1u << 0); // Alpha / Visible
             c.capMask |= (1u << 5); // Material Fill
@@ -717,8 +1036,62 @@ static Vec3 worldToParentLocal(const Vec3& childWorld, const Vec3& parWorld, con
     };
 }
 
+// ---- Resized-vehicle safety (playtest crash: ILLEGAL_INSTRUCTION on a game worker thread) ----
+// A ped climbing into (or seated in) a vehicle whose matrix carries a non-unit scale takes the game
+// down. Rules: a resized scene vehicle keeps its doors locked, nobody is seated into it, and if
+// someone ends up inside anyway its scale is parked at 1.0 until the vehicle is empty again.
+static bool itemHasScale(const SceneItem& it) {
+    return std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f;
+}
+
+static bool vehicleHasOccupant(Entity ent) {
+    if (!ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(ent)) return false;
+    if (!N::VEHICLE::IS_VEHICLE_SEAT_FREE(ent, -1)) return true;
+    return N::VEHICLE::GET_VEHICLE_NUMBER_OF_PASSENGERS(ent) > 0;
+}
+
+// True when this scene vehicle must not take a ped right now (seat/warp guards use it).
+static bool sceneVehicleRefusesPeds(const SceneItem& it) {
+    return it.kind == 0 && !it.fragBroken && itemHasScale(it);
+}
+
+// The one place scene code writes an item's stored scale. Skips FX, shattered frags, and resized
+// vehicles that have someone inside (those are parked at 1.0 by guardResizedVehicle).
+static bool applyItemScale(SceneItem& it) {
+    if (it.kind == 4 || it.fragBroken || !it.ent.valid()) return false;
+    if (it.kind == 0 && itemHasScale(it) && (it.scaleHeld || vehicleHasOccupant(it.ent))) return false;
+    return SR::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
+}
+
+// Per tick for settled scene vehicles: doors follow the scale, and an occupied resized vehicle is
+// put back to 1.0 until it is empty. Natives only run while the vehicle is resized or changing state.
+static void guardResizedVehicle(SceneItem& it, bool periodic) {
+    const bool scaled = !it.fragBroken && itemHasScale(it);
+    if (scaled != it.scaleDoorLock || (scaled && periodic)) {
+        // 2 = locked (nobody can open the doors), 1 = unlocked
+        N::VEHICLE::SET_VEHICLE_DOORS_LOCKED(it.ent, scaled ? 2 : 1);
+        it.scaleDoorLock = scaled;
+    }
+    if (!scaled) {
+        it.scaleHeld = false;
+        return;
+    }
+    const bool occupied = vehicleHasOccupant(it.ent);
+    if (occupied && !it.scaleHeld) {
+        it.scaleHeld = true;
+        SR::setEntityScaleNative(it.ent, 1.0f, 1.0f, false);
+        SL::event("SCALE-GUARD", "uid=%d '%s' has someone inside: scale parked at 1.0", it.uid, it.label.c_str());
+        pushToast(it.label + ": back to normal size while someone is inside (resized cars crash the game when entered)");
+    } else if (!occupied && it.scaleHeld) {
+        it.scaleHeld = false;
+        SR::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, false);
+        SL::event("SCALE-GUARD", "uid=%d '%s' empty again: scale %.2f/%.2f restored", it.uid, it.label.c_str(), it.scaleXY, it.scaleZ);
+    }
+}
+
 // Helper: apply exact position and/or rotation in RADIANS using verified SDK natives!
 static void applyEntityTransform(SceneItem& it, bool applyPos, bool applyRot) {
+    SL::crumb("scene.applyTransform", it.uid, it.parentUid);
     if (it.kind == 4 || it.spawnPending || !it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) return;
     if (it.parentUid > 0) {
         if (wouldCreateAttachCycle(it.uid, it.parentUid)) return;
@@ -749,9 +1122,7 @@ static void applyEntityTransform(SceneItem& it, bool applyPos, bool applyRot) {
                     safeOff, safeRotRad,
                     false, it.attachCollision, childIsPed, true, 2);
                 it.entAttached = true;
-                if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
-                    E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, childIsPed);
-                }
+                if (itemHasScale(it)) applyItemScale(it);
                 return;
             }
         }
@@ -776,18 +1147,28 @@ static void applyEntityTransform(SceneItem& it, bool applyPos, bool applyRot) {
             }
         }
     }
-    // Preserve native entity scale after any position/rotation matrix update (NEVER on shattered fragInst!)
-    if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
-        E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
-    }
+    // Preserve native entity scale after any position/rotation matrix update (never on shattered
+    // fragInst, never on an occupied resized vehicle: applyItemScale checks both)
+    if (itemHasScale(it)) applyItemScale(it);
 }
 
 // Helper: start an emote cleanly on a scene NPC inside ScriptCtxGuard (auto-unfreezing ped so anim plays!)
-static bool startActorEmote(SceneItem& it) {
-    if (it.kind != 1 || !it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) return false;
+struct ActorAnim { uint32_t dictHash; uint32_t clipHash; uint64_t flags; std::string label; };
+// The actor's animation: an Animation Library pick if set, else its emote preset.
+static ActorAnim resolveActorAnim(const SceneItem& it) {
+    if (!it.libDict.empty() && !it.libClip.empty()) {
+        return { E::joaat(it.libDict.c_str()), E::joaat(it.libClip.c_str()), it.libLoop ? 1ull : 2ull, it.libClip };
+    }
     constexpr int kEmCnt = (int)(sizeof(data::kEmotePresets) / sizeof(data::kEmotePresets[0]));
-    int ei = std::clamp(it.animIdx >= 0 ? it.animIdx : 0, 0, kEmCnt - 1);
+    const int ei = std::clamp(it.animIdx >= 0 ? it.animIdx : 0, 0, kEmCnt - 1);
     const auto& em = data::kEmotePresets[ei];
+    return { em.dictHash, em.clipHash, 1ull, em.label };
+}
+
+static bool startActorEmote(SceneItem& it) {
+    if ((it.kind != 1 && it.kind != 2) || !it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) return false;
+    if (it.kind == 2 && it.libDict.empty()) return false;   // animals only play library picks
+    const ActorAnim em = resolveActorAnim(it);
     Ped ped(it.ent);
     // Unfreeze ped so GTA VI's locomotion/anim mixer plays full-body dance/emote smoothly!
     it.frozen = false;
@@ -796,8 +1177,8 @@ static bool startActorEmote(SceneItem& it) {
     if (!ctx.active()) return false;
     if (!N::STREAMING::DOES_ANIM_DICT_EXIST(em.dictHash)) return false;
     if (N::STREAMING::HAS_ANIM_DICT_LOADED(em.dictHash)) {
-        N::PED::CLEAR_PED_TASKS(ped, false);
-        N::PED::TASK_PLAY_ANIM(ped, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, 1ull, 0.0f, 1.0f);
+        FW::CLEAR_PED_TASKS(ped, false);
+        FW::TASK_PLAY_ANIM(ped, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, em.flags, 0.0f, 1.0f);
         it.animPending = false;
         return true;
     }
@@ -1021,6 +1402,21 @@ static void syncSelectedToUiState(ShadesState& s) {
             s.sceneEditFxPresetIdx = sel->fxPresetIdx;
             s.sceneEditFxScale     = sel->fxScale;
             s.sceneEditFxPulse     = sel->fxPulseSec;
+            s.sceneEditFxType      = sel->fxType;
+            s.sceneEditFxR = sel->fxColor[0]; s.sceneEditFxG = sel->fxColor[1]; s.sceneEditFxB = sel->fxColor[2];
+            s.sceneEditFxRange     = sel->fxRange;
+            s.sceneEditFxIntensity = sel->fxIntensity;
+            s.sceneEditFxExtX = sel->fxExtent.x; s.sceneEditFxExtY = sel->fxExtent.y; s.sceneEditFxExtZ = sel->fxExtent.z;
+            s.sceneEditFxFeather   = sel->fxFeather;
+            s.sceneEditFxStrength  = sel->fxStrength;
+            s.sceneEditFxFogIdx    = (sel->fxType == 2) ? std::clamp(sel->fxPresetIdx, 0, kLoopFxPresetCount - 1) : 0;
+            s.sceneEditFxTcIdx     = 0;
+            if (sel->fxType == 3 && sel->fxTcHash != 0u && shades::sdata::isWorldReady()) {
+                const auto& tcs = shades::sdata::timecycles();
+                for (int ti = 0; ti < (int)tcs.size(); ++ti) if (tcs[ti].hash == sel->fxTcHash) { s.sceneEditFxTcIdx = ti; break; }
+            }
+        } else {
+            s.sceneEditFxType = -1;
         }
         if (sel->kitIdx >= 0) s.sceneActorKitIdx = sel->kitIdx;
         if (sel->animIdx >= 0) s.sceneActorAnimIdx = sel->animIdx;
@@ -1054,10 +1450,12 @@ static void syncSelectedToUiState(ShadesState& s) {
         g_lastEditFxPreset = s.sceneEditFxPresetIdx;
         g_lastEditFxScale  = s.sceneEditFxScale;
         g_lastEditFxPulse  = s.sceneEditFxPulse;
+        g_lastFxEdit = captureFxEdit(s);
     }
 }
 
 static void deleteEntitySafe(Entity e) {
+    SL::crumb("scene.deleteEntity");
     if (!e.valid() || !N::ENTITY::DOES_ENTITY_EXIST(e)) return;
     N::ENTITY::DETACH_ENTITY(e, true, true);
     N::ENTITY::SET_ENTITY_VISIBLE(e, false);
@@ -1073,6 +1471,24 @@ static void deleteEntitySafe(Entity e) {
             N::ENTITY::SET_ENTITY_COORDS(copy, Vec3{ 0.0f, 0.0f, -500.0f });
         }
     }
+}
+
+// Gives an adopted world entity back to the game in a sane state (never deletes it).
+static void releaseAdoptedEntity(SceneItem& it) {
+    SL::event("RELEASE", "uid=%d '%s' returned to the world (adopted entity, not deleted)", it.uid, it.label.c_str());
+    if (!it.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it.ent)) return;
+    if (it.entAttached || it.parentUid > 0) N::ENTITY::DETACH_ENTITY(it.ent, true, true);
+    N::ENTITY::FREEZE_ENTITY_POSITION(it.ent, false);
+    N::ENTITY::SET_ENTITY_VISIBLE(it.ent, true);
+    N::ENTITY::SET_ENTITY_INVINCIBLE(it.ent, false);
+    X::resetEntityAlpha(it.ent);
+}
+
+// Removes a scene item's entity from the world: deletes entities we spawned, releases adopted ones.
+static void removeItemEntity(SceneItem& it) {
+    if (it.kind == 4 || !it.ent.valid()) return;
+    if (it.adopted) releaseAdoptedEntity(it);
+    else            deleteEntitySafe(it.ent);
 }
 
 static Hash factionGroupHash(int factionIdx, Ped playerPed) {
@@ -1131,7 +1547,7 @@ static void applyActorSetup(SceneItem& it, Ped playerPed, bool executeLiveRole) 
         }
     }
 
-    if (it.roleIdx == 7 && it.kind == 1) {
+    if (it.roleIdx == 7 && (it.kind == 1 || (it.kind == 2 && !it.libDict.empty()))) {
         // Dance / Emote always unfreezes & starts immediately via ScriptCtxGuard!
         startActorEmote(it);
         return;
@@ -1142,7 +1558,7 @@ static void applyActorSetup(SceneItem& it, Ped playerPed, bool executeLiveRole) 
     }
 
     // Live ACTION! Role execution
-    N::PED::CLEAR_PED_TASKS(ped);
+    FW::CLEAR_PED_TASKS(ped);
     Vec3 myPos = N::ENTITY::GET_ENTITY_COORDS(ped, true);
 
     if (it.kind == 2) {
@@ -1182,13 +1598,16 @@ static void applyActorSetup(SceneItem& it, Ped playerPed, bool executeLiveRole) 
             Vehicle targetVeh{};
             if (it.driveVehUid > 0) {
                 if (SceneItem* vi = findItemByUid(it.driveVehUid)) {
-                    if (vi->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(vi->ent)) targetVeh = Vehicle(vi->ent);
+                    // Resized vehicles never take a ped (game crash): fall back to another one
+                    if (vi->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(vi->ent) && !sceneVehicleRefusesPeds(*vi))
+                        targetVeh = Vehicle(vi->ent);
                 }
             }
             if (!targetVeh.valid()) {
                 float bestD2 = 40.0f * 40.0f;
                 for (const auto& other : g_items) {
                     if (other.kind != 0 || !other.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(other.ent)) continue;
+                    if (sceneVehicleRefusesPeds(other)) continue;
                     float d2 = vLenSq(vSub(N::ENTITY::GET_ENTITY_COORDS(other.ent, false), myPos));
                     if (d2 < bestD2) { bestD2 = d2; targetVeh = Vehicle(other.ent); }
                 }
@@ -1212,7 +1631,10 @@ static void applyActorSetup(SceneItem& it, Ped playerPed, bool executeLiveRole) 
 
 // Callback fired by spawner_fx when a queued Scene entity finishes streaming and spawns!
 static void onSceneSpawnComplete(int uid, Entity ent, bool ok, uint32_t hash32, const std::string& label) {
+    SCENE_PHASE("scene.spawnComplete");
     SceneItem* it = findItemByUid(uid);
+    SL::event("SPAWN", "uid=%d %s '%s' hash=0x%08X -> %s%s", uid, it ? kindTag(it->kind) : "?", label.c_str(), hash32,
+        ok && ent.valid() ? "OK" : "FAILED", it ? "" : " (item already removed; deleting entity)");
     if (!it) {
         if (ok && ent.valid()) deleteEntitySafe(ent);
         return;
@@ -1285,6 +1707,8 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
     it.spawnPending = (kind != 4);
 
     if (kind == 4) {
+        if (!isFiniteVec3(pos)) return 0;
+        SL::event("QUEUE", "uid=%d FX emitter '%s' at (%.1f, %.1f, %.1f)", it.uid, label.c_str(), pos.x, pos.y, pos.z);
         // Anchored PTFX Pyro Emitter (no entity spawn needed!)
         it.fxPresetIdx = (int)hash32;
         it.fxScale = 1.6f;
@@ -1296,9 +1720,25 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
     }
 
     int uid = it.uid;
+    if (kind < 0 || kind > 4) {
+        SL::event("QUEUE", "REJECTED '%s': invalid kind %d (corrupt scene file?)", label.c_str(), kind);
+        return 0;
+    }
+    if (!isFiniteVec3(pos)) {
+        SL::event("QUEUE", "REJECTED %s '%s': non-finite position", kindTag(kind), label.c_str());
+        return 0;
+    }
+    SL::event("QUEUE", "uid=%d %s '%s' hash=0x%08X at (%.1f, %.1f, %.1f) items=%zu",
+        uid, kindTag(kind), label.c_str(), hash32, pos.x, pos.y, pos.z, g_items.size() + 1);
     g_items.push_back(std::move(it));
     if (!spawner::enqueueSceneSpawn(kind, hash32, pos, rotDeg.z, uid, &onSceneSpawnComplete)) {
-        g_items.pop_back();
+        // The spawner may have invoked the callback synchronously and already erased the placeholder:
+        // remove by uid, never blindly pop_back() (that could delete a different item).
+        for (size_t i = 0; i < g_items.size(); ++i) {
+            if (g_items[i].uid == uid) { g_items.erase(g_items.begin() + i); break; }
+        }
+        SL::event("QUEUE", "uid=%d enqueue refused by spawner", uid);
+        rebuildOutlinerLocked();
         return 0;
     }
     rebuildOutlinerLocked();
@@ -1481,6 +1921,8 @@ static bool attachItemToParent(int childUid, int parentUid, ShadesState& s, std:
         };
     }
 
+    SL::event("ATTACH", "child uid=%d '%s' -> parent uid=%d '%s' off=(%.2f, %.2f, %.2f)",
+        child->uid, child->label.c_str(), par->uid, par->label.c_str(), localOff.x, localOff.y, localOff.z);
     par->isBlueprintRoot = true;
     g_activeBpRootUid = par->uid;
     child->parentUid = par->uid;
@@ -1505,12 +1947,9 @@ static bool attachItemToParent(int childUid, int parentUid, ShadesState& s, std:
 }
 
 static void clearEntireScene() {
+    SL::event("CLEAR", "clearing scene (%zu items)", g_items.size());
     spawner::clearSceneSpawnQueue();
-    for (auto& it : g_items) {
-        if (it.kind != 4 && it.ent.valid()) {
-            deleteEntitySafe(it.ent);
-        }
-    }
+    for (auto& it : g_items) removeItemEntity(it);
     g_items.clear();
     g_activeBpRootUid = 0;
     g_outlinerSnapDirty = true;
@@ -1591,6 +2030,22 @@ static std::string jsonEscape(const std::string& s) {
     return out;
 }
 
+// Sets the game clock and (optionally) keeps it frozen there. The main clock-freeze feature only
+// captures the time when it switches ON, so if it is already on we turn it off for a few ticks first.
+static int g_envRefreezeTicks = 0;
+static void setSceneClock(ShadesState& s, int hour, int minute, bool freeze) {
+    N::CLOCK::SET_CLOCK_TIME(hour, minute, 0);
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (freeze && (s.freezeClock || g_state.freezeClock)) {
+        g_state.freezeClock = false;      // re-armed by tick() so the new time is captured
+        g_envRefreezeTicks = 3;
+    } else {
+        g_state.freezeClock = freeze;
+        g_envRefreezeTicks = 0;
+    }
+    s.freezeClock = g_state.freezeClock;
+}
+
 static bool saveJsonProject(const ShadesState& s, const std::string& path) {
     std::ofstream f(path);
     if (!f) return false;
@@ -1602,7 +2057,12 @@ static bool saveJsonProject(const ShadesState& s, const std::string& path) {
       << "  \"name\": \"" << jsonEscape(g_sceneName) << "\",\n"
       << "  \"atmosphere\": { \"weather\": \"" << wh << "\", \"timecycle\": \"" << th
       << "\", \"tcStrength\": " << meta_tuning::currentTimecycleStrength()
-      << ", \"waterOffset\": " << s.v2WaterOffset << " },\n"
+      << ", \"waterOffset\": " << s.v2WaterOffset
+      << ", \"sceneWaterOn\": " << (s.sceneWaterOn ? 1 : 0)
+      << ", \"sceneWaterLevel\": " << (std::isfinite(s.sceneWaterLevel) ? s.sceneWaterLevel : 0.0f)
+      << ", \"sceneWaveLevel\": " << (std::isfinite(s.sceneWaveLevel) ? s.sceneWaveLevel : -1.0f)
+      << ", \"hour\": " << N::CLOCK::GET_CLOCK_HOURS() << ", \"minute\": " << N::CLOCK::GET_CLOCK_MINUTES()
+      << ", \"clockFrozen\": " << (s.freezeClock ? 1 : 0) << " },\n"
       << "  \"keyframes\": [\n";
     for (size_t i = 0; i < g_seqKeyframes.size(); ++i) {
         const auto& k = g_seqKeyframes[i];
@@ -1630,10 +2090,24 @@ static bool saveJsonProject(const ShadesState& s, const std::string& path) {
           << ",\"kit\":" << it.kitIdx << ",\"anim\":" << it.animIdx
           << ",\"fac\":" << it.factionIdx << ",\"role\":" << it.roleIdx
           << ",\"sxy\":" << it.scaleXY << ",\"sz\":" << it.scaleZ
-          << ",\"fxScale\":" << it.fxScale << ",\"fxPulse\":" << it.fxPulseSec << "}"
+          << ",\"fxScale\":" << it.fxScale << ",\"fxPulse\":" << it.fxPulseSec
+          << ",\"fxt\":" << it.fxType << ",\"fxp\":" << it.fxPresetIdx
+          << ",\"fxr\":" << it.fxColor[0] << ",\"fxg\":" << it.fxColor[1] << ",\"fxb\":" << it.fxColor[2]
+          << ",\"fxrg\":" << it.fxRange << ",\"fxin\":" << it.fxIntensity
+          << ",\"fxex\":" << it.fxExtent.x << ",\"fxey\":" << it.fxExtent.y << ",\"fxez\":" << it.fxExtent.z
+          << ",\"fxfe\":" << it.fxFeather << ",\"fxst\":" << it.fxStrength
+          << ",\"fxtc\":\"" << [&]() { char b[12]; std::snprintf(b, sizeof(b), "%08X", it.fxTcHash); return std::string(b); }() << "\""
+          << ",\"lbd\":\"" << jsonEscape(it.libDict) << "\",\"lbc\":\"" << jsonEscape(it.libClip) << "\",\"lbl\":" << (it.libLoop ? 1 : 0) << "}"
           << (i + 1 < g_items.size() ? ",\n" : "\n");
     }
-    f << "  ]\n}\n";
+    f << "  ],\n";
+    {
+        std::string seqJson;
+        sequencer::writeJsonSection(seqJson);   // "sequencer": [ ... ] (Cinematic Sequencer BETA)
+        if (seqJson.empty()) seqJson = "  \"sequencer\": []\n";
+        f << seqJson;
+    }
+    f << "}\n";
     return true;
 }
 
@@ -1677,18 +2151,26 @@ static float extractJsonFieldF(const std::string& line, const char* key, float d
     return (end == line.c_str() + p || !std::isfinite(v)) ? defVal : v;
 }
 
+static bool seqHasContent() {
+    sequencer::Guard g(20000);
+    return g && !sequencer::isEmpty();
+}
+
 static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerPed) {
     std::ifstream f(path);
     if (!f) return false;
     clearEntireScene();
     configureFactionRelationships(playerPed);
+    sequencer::beginLoad();
     std::string line;
-    enum Sec { Root, Keyframes, Entities };
+    enum Sec { Root, Keyframes, Entities, Sequencer };
     Sec sec = Root;
     std::unordered_map<int, int> oldToNewUid;
     std::vector<std::pair<int, int>> pendingParents;
 
     while (std::getline(f, line)) {
+        if (sec == Sequencer) { sequencer::loadJsonLine(line); continue; }
+        if (line.find("\"sequencer\"") != std::string::npos) { sec = Sequencer; continue; }
         if (line.find("\"keyframes\"") != std::string::npos) { sec = Keyframes; continue; }
         if (line.find("\"entities\"")  != std::string::npos) { sec = Entities;  continue; }
         if (line.find("\"atmosphere\"") != std::string::npos) {
@@ -1700,10 +2182,25 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
             uint32_t wHash = wh.empty() ? 0u : static_cast<uint32_t>(std::strtoul(wh.c_str(), nullptr, 16));
             uint32_t tHash = th.empty() ? 0u : static_cast<uint32_t>(std::strtoul(th.c_str(), nullptr, 16));
             meta_tuning::applyAtmosphereHashes(wHash, tHash, tcs);
+            if (tHash == 0u) meta_tuning::clearAtmosphereTimecycle();
+            const int hr = static_cast<int>(extractJsonFieldF(line, "hour", -1.0f));
+            if (hr >= 0 && hr < 24) {
+                const int mn = std::clamp(static_cast<int>(extractJsonFieldF(line, "minute", 0.0f)), 0, 59);
+                setSceneClock(s, hr, mn, extractJsonFieldF(line, "clockFrozen", 0.0f) > 0.5f);
+            }
             s.v2WaterOffset = std::clamp(wo, -50.0f, 100.0f);
+            // Studio Water & Waves (older projects have no fields: override stays off)
+            const float swl = extractJsonFieldF(line, "sceneWaterLevel", 0.0f);
+            const float swv = extractJsonFieldF(line, "sceneWaveLevel", -1.0f);
+            s.sceneWaterOn    = extractJsonFieldF(line, "sceneWaterOn", 0.0f) > 0.5f;
+            s.sceneWaterLevel = std::isfinite(swl) ? std::clamp(swl, -20.0f, 30.0f) : 0.0f;
+            s.sceneWaveLevel  = std::isfinite(swv) ? std::clamp(std::round(swv), -1.0f, 12.0f) : -1.0f;
             {
                 std::lock_guard<std::mutex> lk(g_mutex);
-                g_state.v2WaterOffset = s.v2WaterOffset;
+                g_state.v2WaterOffset   = s.v2WaterOffset;
+                g_state.sceneWaterOn    = s.sceneWaterOn;
+                g_state.sceneWaterLevel = s.sceneWaterLevel;
+                g_state.sceneWaveLevel  = s.sceneWaveLevel;
             }
             continue;
         }
@@ -1740,6 +2237,27 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
             if (SceneItem* it = findItemByUid(newUid)) {
                 it->fxScale    = extractJsonFieldF(line, "fxScale", 1.5f);
                 it->fxPulseSec = extractJsonFieldF(line, "fxPulse", 0.65f);
+                if (kind == 4) {   // BETA FX volumes (older files have no "fxt" -> Pyro)
+                    it->fxType = std::clamp(static_cast<int>(extractJsonFieldF(line, "fxt", 0.0f)), 0, 3);
+                    if (it->fxType != 0) {
+                        const int maxP = (it->fxType == 1) ? kLightPresetCount - 1 : (it->fxType == 2 ? kLoopFxPresetCount - 1 : 0);
+                        it->fxPresetIdx = std::clamp(static_cast<int>(extractJsonFieldF(line, "fxp", 0.0f)), 0, std::max(0, maxP));
+                        it->fxScale     = std::clamp(it->fxScale, 0.1f, 10.0f);
+                    }
+                    it->fxColor[0]  = std::clamp(extractJsonFieldF(line, "fxr", 1.0f), 0.0f, 1.0f);
+                    it->fxColor[1]  = std::clamp(extractJsonFieldF(line, "fxg", 0.85f), 0.0f, 1.0f);
+                    it->fxColor[2]  = std::clamp(extractJsonFieldF(line, "fxb", 0.65f), 0.0f, 1.0f);
+                    it->fxRange     = std::clamp(extractJsonFieldF(line, "fxrg", 8.0f), 0.5f, 60.0f);
+                    it->fxIntensity = std::clamp(extractJsonFieldF(line, "fxin", 4.0f), 0.0f, 40.0f);
+                    it->fxExtent    = Vec3{ std::clamp(extractJsonFieldF(line, "fxex", 8.0f), 0.5f, 200.0f),
+                                            std::clamp(extractJsonFieldF(line, "fxey", 8.0f), 0.5f, 200.0f),
+                                            std::clamp(extractJsonFieldF(line, "fxez", 4.0f), 0.5f, 100.0f), 0.0f };
+                    it->fxFeather   = std::clamp(extractJsonFieldF(line, "fxfe", 3.0f), 0.0f, 50.0f);
+                    it->fxStrength  = std::clamp(extractJsonFieldF(line, "fxst", 1.0f), 0.0f, 1.0f);
+                    std::string tcs;
+                    extractJsonFieldStr(line, "fxtc", tcs);
+                    it->fxTcHash = tcs.empty() ? 0u : static_cast<uint32_t>(std::strtoul(tcs.c_str(), nullptr, 16));
+                }
                 it->isBlueprintRoot = (extractJsonFieldF(line, "bpRoot", 0) > 0.5f);
                 it->attachBoneIdx   = std::clamp(static_cast<int>(extractJsonFieldF(line, "abone", 0)), 0, 6);
                 it->attachCollision = (extractJsonFieldF(line, "acol", 0) > 0.5f);
@@ -1751,6 +2269,12 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
                 };
                 it->scaleXY    = std::clamp(extractJsonFieldF(line, "sxy", 1.0f), 0.20f, 5.00f);
                 it->scaleZ     = std::clamp(extractJsonFieldF(line, "sz",  1.0f), 0.20f, 5.00f);
+                std::string lbd, lbc;
+                if (extractJsonFieldStr(line, "lbd", lbd) && extractJsonFieldStr(line, "lbc", lbc) && !lbd.empty() && !lbc.empty()) {
+                    it->libDict = lbd;
+                    it->libClip = lbc;
+                    it->libLoop = extractJsonFieldF(line, "lbl", 1.0f) > 0.5f;
+                }
                 if (it->isBlueprintRoot && g_activeBpRootUid == 0) g_activeBpRootUid = newUid;
             }
             if (oldUid > 0) oldToNewUid[oldUid] = newUid;
@@ -1771,14 +2295,309 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
         }
     }
     rebuildOutlinerLocked();
-    return !g_items.empty() || !g_seqKeyframes.empty();
+    sequencer::endLoad();
+    {
+        std::vector<std::pair<int, int>> remap(oldToNewUid.begin(), oldToNewUid.end());
+        sequencer::remapBindings(remap);
+    }
+    // Older projects: turn the legacy camera spline into a Sequencer camera track
+    if (g_seqKeyframes.size() >= 2) {
+        std::vector<sequencer::LegacyKey> lk;
+        for (const auto& k : g_seqKeyframes) lk.push_back({ k.pos.x, k.pos.y, k.pos.z, k.yawRad, k.pitchRad });
+        if (sequencer::importLegacy(lk, std::clamp(s.sceneSeqDurPerKf, 1, 20))) {
+            SL::event("SEQ", "imported %zu legacy camera keyframes", g_seqKeyframes.size());
+            g_seqKeyframes.clear();
+        }
+    }
+    return !g_items.empty() || !g_seqKeyframes.empty() || seqHasContent();
 }
+
+// ============================================================================
+// Scene FX Volumes (BETA): point lights, fog volumes, post-process zones (kind 4, fxType 1..3)
+// Runtime state lives here keyed by item uid, so deleted / cleared / reloaded items are cleaned up by a sweep
+// instead of every deletion path having to remember them.
+// ============================================================================
+namespace fxvol {
+
+struct FogRun {
+    int   uid = 0;
+    int   handle = 0;
+    Vec3  pos{};
+    Vec3  rot{};
+    float scale = 0.0f;
+    float alpha = -1.0f;
+    int   preset = -1;
+    int   retryTicks = 0;
+    int   fails = 0;
+    int   checkDiv = 0;
+    Vec3  seenPos{};       // last staged transform seen (debounces restarts while the item is being dragged)
+    Vec3  seenRot{};
+    int   settleTicks = 0;
+};
+
+static std::vector<FogRun> g_fog;
+static bool     g_ppActive = false;
+static uint32_t g_ppHash = 0;
+static float    g_ppStrength = -1.0f;
+static int      g_ppDiv = 0;
+
+static Vec3 viewPos() {
+    Vec3 c = N::CAMERA::GET_FINAL_RENDERED_CAM_COORD();
+    if (!isFiniteVec3(c) || vLenSq(c) < 0.01f) c = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
+    return c;
+}
+
+static void stopFog(FogRun& r) {
+    if (r.handle > 0) {
+        X::stopParticleFxLoopedEx(r.handle, false);
+        X::removeParticleFx(r.handle);
+        SL::event("FXVOL", "fog uid=%d stopped (handle %d)", r.uid, r.handle);
+    }
+    r.handle = 0;
+}
+
+static void restoreBaseTimecycle() {
+    if (!g_ppActive) return;
+    const uint32_t base = meta_tuning::currentTimecycleHash();
+    if (base != 0u) {
+        N::GRAPHICS::SET_TIMECYCLE_MODIFIER(base);
+        N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(meta_tuning::currentTimecycleStrength());
+    } else {
+        N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
+    }
+    g_ppActive = false;
+    g_ppHash = 0;
+    g_ppStrength = -1.0f;
+}
+
+bool anyActive() { return !g_fog.empty() || g_ppActive; }
+
+void stopAll() {
+    for (auto& r : g_fog) stopFog(r);
+    g_fog.clear();
+    restoreBaseTimecycle();
+}
+
+void tick() {
+    const Vec3 cam = viewPos();
+    if (!isFiniteVec3(cam)) return;
+
+    // ---- Point lights: nearest kMaxDrawnLights within 160 m, drawn every frame ----
+    {
+        struct L { float d2; const SceneItem* it; };
+        static std::vector<L> lights;
+        lights.clear();
+        for (const auto& it : g_items) {
+            if (it.kind != 4 || it.fxType != 1 || !isFiniteVec3(it.stagedPos)) continue;
+            const float d2 = vLenSq(vSub(it.stagedPos, cam));
+            if (d2 < 160.0f * 160.0f) lights.push_back({ d2, &it });
+        }
+        if ((int)lights.size() > kMaxDrawnLights) {
+            std::nth_element(lights.begin(), lights.begin() + kMaxDrawnLights, lights.end(), [](const L& a, const L& b) { return a.d2 < b.d2; });
+            lights.resize(kMaxDrawnLights);
+        }
+        for (const auto& l : lights) {
+            const SceneItem& it = *l.it;
+            const int r = std::clamp(static_cast<int>(it.fxColor[0] * 255.0f), 0, 255);
+            const int g = std::clamp(static_cast<int>(it.fxColor[1] * 255.0f), 0, 255);
+            const int b = std::clamp(static_cast<int>(it.fxColor[2] * 255.0f), 0, 255);
+            N::GRAPHICS::DRAW_LIGHT_WITH_RANGE(it.stagedPos, r, g, b, std::clamp(it.fxRange, 0.5f, 60.0f), std::clamp(it.fxIntensity, 0.0f, 40.0f));
+        }
+    }
+
+    // ---- Fog volumes: looped effects, started / stopped by distance, nearest kMaxLiveFog ----
+    {
+        // sweep runs whose item is gone or no longer a fog volume
+        for (int i = (int)g_fog.size() - 1; i >= 0; --i) {
+            const SceneItem* it = findItemByUid(g_fog[i].uid);
+            if (!it || it->kind != 4 || it->fxType != 2) { stopFog(g_fog[i]); g_fog.erase(g_fog.begin() + i); }
+        }
+        struct F { float d2; SceneItem* it; };
+        static std::vector<F> wanted;
+        wanted.clear();
+        for (auto& it : g_items) {
+            if (it.kind != 4 || it.fxType != 2 || !isFiniteVec3(it.stagedPos)) continue;
+            const float d2 = vLenSq(vSub(it.stagedPos, cam));
+            if (d2 < 140.0f * 140.0f) wanted.push_back({ d2, &it });
+        }
+        if ((int)wanted.size() > kMaxLiveFog) {
+            std::nth_element(wanted.begin(), wanted.begin() + kMaxLiveFog, wanted.end(), [](const F& a, const F& b) { return a.d2 < b.d2; });
+            wanted.resize(kMaxLiveFog);
+        }
+        // stop runs that are no longer wanted (too far / over the cap)
+        for (auto& r : g_fog) {
+            bool want = false;
+            for (const auto& w : wanted) if (w.it->uid == r.uid) { want = true; break; }
+            if (!want && r.handle > 0) stopFog(r);
+        }
+        for (const auto& w : wanted) {
+            SceneItem& it = *w.it;
+            FogRun* run = nullptr;
+            for (auto& r : g_fog) if (r.uid == it.uid) { run = &r; break; }
+            if (!run) { g_fog.push_back(FogRun{}); run = &g_fog.back(); run->uid = it.uid; }
+            const int preset = std::clamp(it.fxPresetIdx, 0, kLoopFxPresetCount - 1);
+            const float scale = std::clamp(it.fxScale, 0.1f, 10.0f);
+            if (run->handle > 0) {
+                const bool moved = vLen(vSub(run->pos, it.stagedPos)) > 0.05f || vLen(vSub(run->rot, it.stagedRot)) > 0.5f;
+                // While a slider / gizmo drag is still moving the item, keep the running loop where it is and
+                // restart once it has been still for ~8 ticks (was: stop+start every tick, flicker + log spam).
+                const bool stillMoving = vLen(vSub(run->seenPos, it.stagedPos)) > 0.01f || vLen(vSub(run->seenRot, it.stagedRot)) > 0.1f;
+                run->seenPos = it.stagedPos;
+                run->seenRot = it.stagedRot;
+                run->settleTicks = stillMoving ? 0 : std::min(run->settleTicks + 1, 1000);
+                const bool restyled = run->preset != preset || std::fabs(run->scale - scale) > 0.05f;
+                if ((moved || restyled) && run->settleTicks < 8) {
+                    // wait for the edit to settle
+                } else if (moved || restyled) {
+                    stopFog(*run);            // restart at the new spot / look
+                    run->retryTicks = 2;
+                    run->fails = 0;
+                } else if (++run->checkDiv >= 45) {
+                    run->checkDiv = 0;
+                    if (!X::doesParticleFxLoopedExist(run->handle)) { run->handle = 0; run->retryTicks = 10; }
+                }
+            }
+            if (run->handle <= 0) {
+                if (run->fails >= 4) {                               // give up until another preset is picked
+                    if (run->preset == preset) continue;
+                    run->fails = 0;
+                }
+                if (run->retryTicks > 0) { --run->retryTicks; continue; }
+                const auto& fp = kFogPresets[preset];
+                X::requestNamedPtfxAsset(fp.asset);
+                if (!X::hasNamedPtfxAssetLoaded(fp.asset)) { run->retryTicks = 8; continue; }
+                X::useParticleFxAsset(fp.asset);
+                const Vec3 rotRad{ it.stagedRot.x * kDeg2Rad, it.stagedRot.y * kDeg2Rad, it.stagedRot.z * kDeg2Rad };
+                const int h = X::startParticleFxLoopedAtCoord(fp.effect, it.stagedPos, rotRad, scale);
+                if (h > 0) {
+                    run->handle = h;
+                    run->pos = it.stagedPos;
+                    run->rot = it.stagedRot;
+                    run->scale = scale;
+                    run->preset = preset;
+                    run->alpha = -1.0f;
+                    run->checkDiv = 0;
+                    run->seenPos = it.stagedPos;
+                    run->seenRot = it.stagedRot;
+                    run->settleTicks = 0;
+                    X::setParticleFxLoopedFarClipDist(h, 220.0f);
+                    SL::event("FXVOL", "%s uid=%d '%s' started handle=%d", isWaterFxPreset(preset) ? "water" : "fog", it.uid, fp.label, h);
+                } else {
+                    ++run->fails;
+                    run->preset = preset;
+                    run->retryTicks = 90;
+                    SL::event("FXVOL", "%s uid=%d '%s' start failed (%d/4)", isWaterFxPreset(preset) ? "water" : "fog", it.uid, fp.label, run->fails);
+                }
+            }
+            if (run->handle > 0) {
+                const float a = std::clamp(it.fxStrength, 0.0f, 1.0f);
+                if (std::fabs(a - run->alpha) > 0.01f) { X::setParticleFxLoopedAlpha(run->handle, a); run->alpha = a; }
+            }
+        }
+    }
+
+    // ---- Post-process zones: the zone the camera is deepest inside wins (edge-feathered strength) ----
+    if (++g_ppDiv >= 3) {
+        g_ppDiv = 0;
+        float best = 0.0f;
+        uint32_t bestHash = 0;
+        for (const auto& it : g_items) {
+            if (it.kind != 4 || it.fxType != 3 || it.fxTcHash == 0u) continue;
+            const Vec3 dlt = vSub(cam, it.stagedPos);
+            const float yr = -it.stagedRot.z * kDeg2Rad;
+            const float cy = std::cos(yr), sy = std::sin(yr);
+            const float lx = dlt.x * cy - dlt.y * sy;
+            const float ly = dlt.x * sy + dlt.y * cy;
+            const float ex = std::max(0.25f, it.fxExtent.x), ey = std::max(0.25f, it.fxExtent.y), ez = std::max(0.25f, it.fxExtent.z);
+            const float ix = ex - std::fabs(lx), iy = ey - std::fabs(ly), iz = ez - std::fabs(dlt.z);
+            if (ix < 0.0f || iy < 0.0f || iz < 0.0f) continue;
+            const float inner = std::min(ix, std::min(iy, iz));
+            float wgt = (it.fxFeather > 0.05f) ? std::clamp(inner / it.fxFeather, 0.0f, 1.0f) : 1.0f;
+            wgt *= std::clamp(it.fxStrength, 0.0f, 1.0f);
+            if (wgt > best) { best = wgt; bestHash = it.fxTcHash; }
+        }
+        if (best > 0.005f && bestHash != 0u) {
+            if (!g_ppActive || bestHash != g_ppHash) {
+                N::GRAPHICS::SET_TIMECYCLE_MODIFIER(bestHash);
+                g_ppActive = true;
+                g_ppHash = bestHash;
+                g_ppStrength = -1.0f;
+            }
+            if (std::fabs(best - g_ppStrength) > 0.02f) {
+                N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(best);
+                g_ppStrength = best;
+            }
+        } else {
+            restoreBaseTimecycle();
+        }
+    }
+}
+
+} // namespace fxvol
+
+// ============================================================================
+// Studio "Water & Waves": a scene-only sea level offset (added on top of the World menu value) and an
+// ocean wave strength (Beaufort 0..12). Only applied while the Studio workspace or Studio camera is in
+// use; everything is put back to the World menu values when both close, on Clear Scene and on unload.
+// Uses the same SEH-guarded engine helpers as the World menu. (WATER::_OVERRIDE_OCEAN_BEAUFORT_SCALE
+// calls the same engine function as setWaterSeaState and its 2nd argument is undocumented, so the
+// proven helper is used instead.) This changes the look of the existing ocean only: it never adds water.
+// ============================================================================
+namespace waterfx {
+
+static bool  g_on = false;            // override currently applied
+static float g_appliedLevel = 0.0f;   // absolute offset written last
+static int   g_appliedWave = -2;      // sea state written last
+
+static float wantLevel(const ShadesState& s) {
+    const float lvl = std::isfinite(s.sceneWaterLevel) ? std::clamp(s.sceneWaterLevel, -20.0f, 30.0f) : 0.0f;
+    const float world = std::isfinite(s.v2WaterOffset) ? s.v2WaterOffset : 0.0f;
+    return std::clamp(world + lvl, -100.0f, 120.0f);
+}
+static int wantWave(const ShadesState& s) {
+    const int w = std::isfinite(s.sceneWaveLevel) ? static_cast<int>(std::lround(s.sceneWaveLevel)) : -1;
+    return (w >= 0) ? std::min(w, 12) : std::clamp(s.v2SeaState, -1, 12);   // -1 here = keep the World setting
+}
+
+static void restoreTo(float world, int sea) {
+    if (!g_on) return;
+    SL::crumb("waterfx.restore");
+    world = std::isfinite(world) ? std::clamp(world, -100.0f, 120.0f) : 0.0f;
+    sea = std::clamp(sea, -1, 12);
+    E::rage::setWaterHeightOffset(world);
+    E::rage::setWaterSeaState(sea);
+    g_on = false;
+    g_appliedWave = -2;
+    SL::event("WATERFX", "scene Water & Waves OFF (sea level back to %+.1f m, waves %d)", world, sea);
+}
+static void restore(const ShadesState& s) { restoreTo(s.v2WaterOffset, s.v2SeaState); }
+
+static void tick(const ShadesState& s) {
+    const bool want = s.sceneWaterOn && (s.sceneWorkspaceOpen || s.sceneStudioCam);
+    if (!want) { restore(s); return; }
+    const float lvl = wantLevel(s);
+    const int wave = wantWave(s);
+    if (!g_on) SL::event("WATERFX", "scene Water & Waves ON (sea level %+.1f m, waves %d)", lvl, wave);
+    if (!g_on || std::fabs(lvl - g_appliedLevel) > 0.02f) {
+        SL::crumb("waterfx.level", static_cast<int>(lvl * 10.0f));
+        E::rage::setWaterHeightOffset(lvl);
+        g_appliedLevel = lvl;
+    }
+    if (!g_on || wave != g_appliedWave) {
+        SL::crumb("waterfx.waves", wave);
+        E::rage::setWaterSeaState(wave);
+        g_appliedWave = wave;
+    }
+    g_on = true;
+}
+
+} // namespace waterfx
 
 static void triggerAllPyroCues() {
     int fired = 0;
     constexpr int kOsCount = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
     for (auto& it : g_items) {
-        if (it.kind == 4) {
+        if (it.kind == 4 && it.fxType == 0) {
             const auto& os = data::kPtfxOneShots[std::clamp(it.fxPresetIdx, 0, kOsCount - 1)];
             ptfx_spooner::triggerBurstAtCoord(os.assetHash, os.effectHash, it.stagedPos, it.fxScale, 2, 0.6f);
             ++fired;
@@ -2097,6 +2916,90 @@ static bool loadSceneFromDisk(const std::string& path, ShadesState& s, Ped playe
     return queued > 0;
 }
 
+// BETA: places a point light / fog volume / post-process zone (kind 4, fxType 1..3)
+// loopPresetOverride >= 0 (fxType 2 only): place that looped preset (Water FX kit emitters) instead of the Fog tile pick.
+static void placeFxVolume(ShadesState& s, int fxType, Vec3 targetPos, int loopPresetOverride = -1) {
+    namespace SD = shades::sdata;
+    int count = 0;
+    for (const auto& it : g_items) if (it.kind == 4 && it.fxType == fxType) ++count;
+    const int cap = (fxType == 1) ? kMaxSceneLights : (fxType == 2 ? kMaxSceneFog : kMaxScenePpZones);
+    if (count >= cap) {
+        pushToast("Limit reached: " + std::to_string(cap) + (fxType == 1 ? " lights" : (fxType == 2 ? " looped fog / water emitters" : " PP zones")) + " per scene (BETA)");
+        return;
+    }
+    std::string label;
+    int preset = 0;
+    uint32_t tcHash = 0;
+    if (fxType == 1) {
+        preset = std::clamp(s.sceneLightPresetIdx, 0, kLightPresetCount - 1);
+        label = std::string("Light: ") + kLightPresets[preset].label;
+        targetPos.z += 1.2f;
+    } else if (fxType == 2) {
+        preset = (loopPresetOverride >= 0) ? std::clamp(loopPresetOverride, 0, kLoopFxPresetCount - 1)
+                                           : std::clamp(s.sceneFogPresetIdx, 0, kFogPresetCount - 1);
+        label = std::string(loopFxPrefix(preset)) + kFogPresets[preset].label;
+        targetPos.z += isWaterFxPreset(preset) ? 0.05f : 0.15f;
+    } else {
+        if (!SD::isWorldReady() || SD::timecycles().empty()) { pushToast("Timecycle list still loading - try again in a moment"); return; }
+        const int ti = std::clamp(s.scenePpTcIdx, 0, (int)SD::timecycles().size() - 1);
+        tcHash = SD::timecycles()[ti].hash;
+        label = "PP Zone: " + SD::timecycles()[ti].name;
+        targetPos.z += 1.0f;
+    }
+    const int uid = queueSceneItem(4, (uint32_t)preset, label, targetPos, Vec3{ 0, 0, s.scenePlaceHeading }, true, true);
+    SceneItem* it = findItemByUid(uid);
+    if (!it) { pushToast("Could not place FX volume"); return; }
+    it->fxType = fxType;
+    it->fxPresetIdx = preset;
+    it->fxScale = 1.0f;
+    it->fxStrength = 1.0f;
+    if (fxType == 1) {
+        const auto& lp = kLightPresets[preset];
+        it->fxColor[0] = lp.r; it->fxColor[1] = lp.g; it->fxColor[2] = lp.b;
+        it->fxRange = lp.range;
+        it->fxIntensity = lp.intensity;
+    } else if (fxType == 3) {
+        it->fxTcHash = tcHash;
+        it->fxExtent = Vec3{ 8.0f, 8.0f, 4.0f, 0.0f };
+        it->fxFeather = 3.0f;
+    }
+    SL::event("FXVOL", "placed type=%d uid=%d '%s'", fxType, uid, label.c_str());
+    s.sceneSelectedIdx = std::max(0, (int)g_items.size() - 1);
+    g_lastSelectedUid = -1;
+    rebuildOutlinerLocked();
+    pushToast("Placed " + label + (isWaterFxPreset(preset) && fxType == 2 ? " (water effect, not swimmable)" : " (BETA)"));
+}
+
+// Water FX kit: places the picked prop (like a 26k prop) or looped water emitter at the placement reticle.
+static void placeWaterKit(ShadesState& s, Vec3 pPos) {
+    const int n = waterKitCount();
+    const int idx = std::clamp(s.sceneWaterKitIdx, 0, n - 1);
+    Vec3 pos = (g_reticleValid && (s.sceneStudioCam || s.sceneWorkspaceOpen)) ? g_reticleWorldPos
+             : vAdd(s.sceneStudioCam ? g_studioCamPos : pPos, vMul(camForwardRad(), 6.0f));
+    if (!isFiniteVec3(pos)) { pushToast("No valid spot to place at - aim at the ground first"); return; }
+    if (waterKitIsEmitter(idx)) {
+        placeFxVolume(s, 2, pos, kWaterFxFirst + (idx - kWaterPropCount));
+        return;
+    }
+    const WaterProp& wp = kWaterProps[idx];
+    const uint32_t h32 = waterJoaat(wp.model);
+    float gz = pos.z;
+    if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 3.0f }, 0, &gz) != 0 && std::isfinite(gz) && std::fabs(gz - pos.z) < 6.0f) {
+        float zOff = 0.0f;
+        if (const auto* info = shades::sdata::findObjectByHash(h32)) zOff = -info->minZ;
+        pos.z = gz + (std::isfinite(zOff) ? std::clamp(zOff, -2.0f, 2.0f) : 0.0f);
+    }
+    const int uid = queueSceneItem(3, h32, wp.model, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, true, false);
+    if (uid <= 0) {
+        pushToast(std::string("'") + wp.label + "' isn't available in this area - try a looped water emitter instead");
+        return;
+    }
+    s.sceneSelectedIdx = std::max(0, static_cast<int>(g_items.size()) - 1);
+    g_lastSelectedUid = -1;
+    rebuildOutlinerLocked();
+    pushToast(std::string("Placed ") + wp.label + " (water prop - effect only, not swimmable)");
+}
+
 static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
     float rad = pHeading * kDeg2Rad;
     Vec3 fwd{ -std::sin(rad), std::cos(rad), 0.0f };
@@ -2122,6 +3025,10 @@ static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
         g_quickPlaceStackIdx = 0;
     }
 
+    if (kind == 4 && s.sceneFxTypeIdx >= 1 && s.sceneFxTypeIdx <= 3) {
+        placeFxVolume(s, s.sceneFxTypeIdx, targetPos);
+        return;
+    }
     if (kind == 4) {
         constexpr int kOsCnt = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
         int fi = std::clamp(s.ptfxOneShotIdx, 0, kOsCnt - 1);
@@ -2155,7 +3062,7 @@ static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
     int rol = (kind == 1 || kind == 2) ? s.sceneActorRoleIdx : 0;
     int uid = queueSceneItem(kind, h32, lbl, targetPos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, frz, false, kit, -1, fac, rol, s.sceneActorSpeechIdx);
     if (uid > 0) {
-        if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
+        if (FG_SCOPE(s.sceneBlueprintMode); s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
             if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {
                 if (par->kind != 4 && par->uid != uid) {
                     if (SceneItem* ch = findItemByUid(uid)) {
@@ -2223,10 +3130,21 @@ static void selectSceneEntityNearCrosshair(ShadesState& s) {
     Entity adoptEnt{};
     int adoptKind = -1;
     float adoptBest = 1e9f;
+    Entity playerVeh{};
+    if (N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) playerVeh = N::PED::GET_VEHICLE_PED_IS_USING(playerPed);
+    int skippedOwned = 0;
     auto scanPool = [&](int n, int kind) {
         for (int i = 0; i < n; ++i) {
             Entity e(s_pickBuf[i]);
             if (!e.valid() || e == playerPed || !N::ENTITY::DOES_ENTITY_EXIST(e)) continue;
+            // Never adopt the player, the player's own vehicle, or anything a game/story script owns
+            // (partner, mission peds & vehicles): moving/deleting those is a known hard-crash path.
+            if (playerVeh.valid() && e == playerVeh) continue;
+            if (kind == 1 && N::PED::IS_PED_A_PLAYER(Ped(e))) continue;
+            bool alreadyInScene = false;
+            for (const auto& si : g_items) if (si.ent == e) { alreadyInScene = true; break; }
+            if (alreadyInScene) continue;
+            if (N::ENTITY::IS_ENTITY_A_MISSION_ENTITY(e)) { ++skippedOwned; continue; }
             Vec3 p = N::ENTITY::GET_ENTITY_COORDS(e, false);
             Vec3 diff = vSub(p, camPos);
             float dist = vLen(diff);
@@ -2256,6 +3174,9 @@ static void selectSceneEntityNearCrosshair(ShadesState& s) {
         float hdgDeg = std::fmod(N::ENTITY::GET_ENTITY_HEADING(adoptEnt) * (180.0f / kPi) + 360.0f, 360.0f);
         it.stagedRot = Vec3{ 0.0f, 0.0f, hdgDeg };
         it.frozen = false;
+        it.adopted = true;
+        SL::event("ADOPT", "uid=%d %s '%s' adopted from the world (will be released, never deleted)",
+            it.uid, kindTag(it.kind), it.label.c_str());
         g_items.push_back(std::move(it));
         s.sceneSelectedIdx = (int)g_items.size() - 1;
         g_lastSelectedUid = -1;
@@ -2265,12 +3186,16 @@ static void selectSceneEntityNearCrosshair(ShadesState& s) {
         return;
     }
 
+    if (skippedOwned > 0) {
+        pushToast("That NPC/vehicle belongs to a game script (story/mission) — can't adopt it safely");
+        return;
+    }
     pushToast(g_items.empty() ? "No scene or world NPC/Vehicle under crosshair" : "No scene item under crosshair");
 }
 
 static void toggleFreezeScene(ShadesState& s, Ped playerPed) {
     s.sceneFrozen = !s.sceneFrozen;
-    if (s.sceneFrozen) g_actionLive = false;
+    if (FG_SCOPE(s.sceneFrozen); s.sceneFrozen) g_actionLive = false;
     for (auto& it : g_items) {
         it.frozen = s.sceneFrozen;
         if (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent)) {
@@ -2309,20 +3234,305 @@ void initDefaults() {
     refreshDiskSceneList();
 }
 
+// Dumps every scene item to the scene log (used by F10 bug marks and before risky operations).
+static void logSceneItems(const char* reason) {
+    SL::event("ITEMS", "%s: %zu item(s), pending spawns=%d, safeMode=%s", reason, g_items.size(),
+        spawner::getSceneSpawnQueueCount(), g_sceneSafeMode.load() ? "ON" : "OFF");
+    for (size_t i = 0; i < g_items.size() && i < 64; ++i) {
+        const auto& it = g_items[i];
+        const bool alive = (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent));
+        SL::event("ITEMS", "  #%zu uid=%d %s '%s' hash=0x%08X %s%s%s parent=%d scale=%.2f/%.2f pos=(%.1f, %.1f, %.1f)",
+            i, it.uid, kindTag(it.kind), it.label.c_str(), it.hash32,
+            it.spawnPending ? "[SPAWNING]" : (it.kind == 4 ? "[FX]" : (alive ? "[LIVE]" : "[GONE]")),
+            it.frozen ? "[FRZ]" : "", it.attachPending ? "[ATTACH-PENDING]" : "",
+            it.parentUid, it.scaleXY, it.scaleZ, it.stagedPos.x, it.stagedPos.y, it.stagedPos.z);
+    }
+}
+
+// Logs scene-editor state transitions + a heartbeat every 5 s while the editor is in use.
+static void logSceneStateChanges(const ShadesState& s) {
+    static bool s_first = true;
+    static bool s_prevSafe = true, s_prevWs = false, s_prevCam = false;
+    static DWORD s_lastBeat = 0;
+    static bool s_prevF10 = false;
+
+    const bool safe = s.sceneSafeMode;
+    g_sceneSafeMode.store(safe, std::memory_order_relaxed);
+    if (s_first || safe != s_prevSafe) {
+        SL::event("SAFE-MODE", "%s%s", safe ? "ON" : "OFF",
+            safe ? " (direct engine writes blocked: RGB/neon/livery, outfits, morphs, walk styles, vocals)"
+                 : " (all Scene Editor engine features enabled)");
+        s_prevSafe = safe;
+    }
+    if (s_first || s.sceneWorkspaceOpen != s_prevWs) {
+        if (!s_first || s.sceneWorkspaceOpen) SL::event("WORKSPACE", "%s", s.sceneWorkspaceOpen ? "opened" : "closed");
+        s_prevWs = s.sceneWorkspaceOpen;
+    }
+    if (s_first || s.sceneStudioCam != s_prevCam) {
+        if (!s_first || s.sceneStudioCam) SL::event("STUDIO-CAM", "%s", s.sceneStudioCam ? "ON (player hidden & frozen)" : "OFF");
+        s_prevCam = s.sceneStudioCam;
+    }
+    s_first = false;
+
+    const bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+    if (f10 && !s_prevF10) {
+        SL::event("BUGMARK", "=== F10 pressed: player marked a bug here ===");
+        logSceneItems("bugmark");
+        SL::dumpRing("BUGMARK: last steps before F10");
+    }
+    s_prevF10 = f10;
+
+    const bool active = s.sceneWorkspaceOpen || s.sceneStudioCam || !g_items.empty();
+    const DWORD now = GetTickCount();
+    if (active && now - s_lastBeat >= 5000u) {
+        s_lastBeat = now;
+        SL::event("HEARTBEAT", "items=%zu pending=%d sel=%d workspace=%d cam=%d slowmo=%.2f undo=%zu",
+            g_items.size(), spawner::getSceneSpawnQueueCount(), s.sceneSelectedIdx,
+            s.sceneWorkspaceOpen ? 1 : 0, s.sceneStudioCam ? 1 : 0, s.sceneSlowMo, g_undoStack.size());
+    }
+}
+
+// ============================================================================
+// "Prop not streamed here" helper: guess which interior (MLO) a prop belongs to from
+// words in its name / object folder (e.g. mint_towel_prison_01c -> Leonida State Prison).
+// ============================================================================
+struct InteriorSuggestion { bool valid = false; std::string interior; std::string prop; Vec3 pos{}; };
+static InteriorSuggestion g_interiorHint;
+
+static bool suggestInteriorForProp(const std::string& propName, uint32_t propHash, Vec3 refPos, InteriorSuggestion& out) {
+    namespace SD = shades::sdata;
+    if (!SD::isWorldReady() || SD::interiors().empty()) return false;
+    static const char* kStop[] = { "prop", "props", "mint", "clutter", "modular", "dressing", "static", "small", "large",
+        "base", "door", "doors", "frame", "glass", "single", "double", "decal", "light", "lights", "interiors", "interior",
+        "bespoke", "overlays", "overlay", "structures", "branding", "snapprops", "windows", "mirrors", "black", "white", "brown" };
+    static const std::pair<const char*, const char*> kAlias[] = {
+        { "jail", "prison" }, { "cell", "prison" }, { "hosp", "hospital" }, { "med", "medical" }, { "pol", "police" },
+        { "cop", "police" }, { "lspd", "police" }, { "vcpd", "police" }, { "strip", "club" }, { "nightclub", "club" },
+        { "diner", "diner" }, { "gym", "gym" }, { "motel", "motel" }, { "hotel", "hotel" }, { "bank", "bank" } };
+    std::vector<std::string> toks;
+    auto addWords = [&](const std::string& src) {
+        std::string w;
+        for (size_t i = 0; i <= src.size(); ++i) {
+            const char c = i < src.size() ? (char)std::tolower((unsigned char)src[i]) : '_';
+            if (c >= 'a' && c <= 'z') { w.push_back(c); continue; }
+            if (!w.empty()) {
+                for (const auto& a : kAlias) if (w == a.first) { w = a.second; break; }
+                bool stop = w.size() < 4 && w != "bar" && w != "gym";
+                for (const char* st : kStop) if (w == st) { stop = true; break; }
+                if (!stop && std::find(toks.begin(), toks.end(), w) == toks.end()) toks.push_back(w);
+                w.clear();
+            }
+        }
+    };
+    addWords(propName);
+    if (const auto* info = SD::findObjectByHash(propHash)) addWords(info->group);
+    if (toks.empty()) return false;
+
+    int bestScore = 0; float bestDist = 1e12f; const SD::InteriorEntry* best = nullptr;
+    for (const auto& in : SD::interiors()) {
+        if (in.displayName.empty()) continue;
+        std::string hay = in.displayName + " " + in.name;
+        for (char& c : hay) c = (char)std::tolower((unsigned char)c);
+        int score = 0;
+        for (const auto& tk : toks) if (hay.find(tk) != std::string::npos) ++score;
+        if (score == 0) continue;
+        const float dx = in.x - refPos.x, dy = in.y - refPos.y;
+        const float d2 = dx * dx + dy * dy;
+        if (score > bestScore || (score == bestScore && d2 < bestDist)) { bestScore = score; bestDist = d2; best = &in; }
+    }
+    if (!best) return false;
+    out.valid = true;
+    out.interior = best->displayName;
+    out.prop = propName;
+    out.pos = Vec3{ best->x, best->y, best->z };
+    return true;
+}
+
+// ============================================================================
+// Auto-save & crash backups  (ShadesScenes\_autosave\autosave_<time>_<why>.shades.json)
+// Periodic save while the scene changed, plus an immediate backup when Crash Recovery
+// blocks a crash and right before risky scan jobs. Identical content is never re-saved.
+// ============================================================================
+namespace autosave {
+constexpr int kKeepFiles = 8;
+static uint64_t    g_lastSaveMs     = 0;
+static uint64_t    g_lastHash       = 0;
+static uint32_t    g_seenRecovered  = 0;
+static const char* g_pendingReason  = nullptr;
+static bool        g_announced      = false;
+static uint64_t    g_failUntilMs    = 0;
+
+static std::string dir() {
+    std::string d = getScenesDir() + "\\_autosave";
+    CreateDirectoryA(d.c_str(), nullptr);
+    return d;
+}
+
+static uint64_t fnv1aFile(const std::string& path, bool& ok) {
+    ok = false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 0;
+    // Hash line by line, skipping the atmosphere line: the clock moves every minute and
+    // shouldn't make an otherwise unchanged scene count as "changed".
+    uint64_t h = 1469598103934665603ull;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.find("\"atmosphere\"") != std::string::npos) continue;
+        for (unsigned char c : line) { h ^= c; h *= 1099511628211ull; }
+        h ^= '\n'; h *= 1099511628211ull;
+    }
+    ok = true;
+    return h;
+}
+
+struct FileEntry { std::string name; uint64_t time; };
+static std::vector<FileEntry> listFiles() {
+    std::vector<FileEntry> out;
+    std::string pat = dir() + "\\autosave_*.shades.json";
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        uint64_t t = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        out.push_back({ fd.cFileName, t });
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end(), [](const FileEntry& a, const FileEntry& b) { return a.time > b.time; });
+    return out;
+}
+
+static std::string newestPath() {
+    auto files = listFiles();
+    return files.empty() ? std::string() : dir() + "\\" + files.front().name;
+}
+
+static bool sceneHasContent() { return !g_items.empty() || !g_seqKeyframes.empty() || seqHasContent(); }
+
+// Saves now. Returns 1 = saved, 0 = unchanged (skipped), -1 = failed / nothing to save.
+static int saveNow(const ShadesState& s, const char* why) {
+    if (!sceneHasContent()) return -1;
+    SL::PhaseScope ph(SL::Role::Script, "scene.autosave");
+    const std::string d = dir();
+    const std::string tmp = d + "\\_writing.tmp";
+    if (!saveJsonProject(s, tmp)) {
+        SL::event("AUTOSAVE", "FAILED writing %s (%s)", tmp.c_str(), why);
+        return -1;
+    }
+    bool ok = false;
+    const uint64_t h = fnv1aFile(tmp, ok);
+    if (ok && h == g_lastHash) { DeleteFileA(tmp.c_str()); return 0; }
+
+    SYSTEMTIME st{}; GetLocalTime(&st);
+    char name[MAX_PATH];
+    std::snprintf(name, sizeof(name), "%s\\autosave_%04d%02d%02d_%02d%02d%02d_%s.shades.json",
+        d.c_str(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, why);
+    if (!MoveFileExA(tmp.c_str(), name, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(tmp.c_str());
+        SL::event("AUTOSAVE", "FAILED rename to %s (err %lu)", name, GetLastError());
+        return -1;
+    }
+    g_lastHash = h;
+    auto files = listFiles();
+    for (size_t i = kKeepFiles; i < files.size(); ++i) DeleteFileA((d + "\\" + files[i].name).c_str());
+    SL::event("AUTOSAVE", "%s -> %s (%zu ents, %zu KFs)", why, name, g_items.size(), g_seqKeyframes.size());
+    return 1;
+}
+
+static void request(const char* why) { if (!g_pendingReason) g_pendingReason = why; }
+
+// Called every scene tick (cheap unless a save is due).
+static void tick(ShadesState& s) {
+    const uint64_t now = GetTickCount64();
+    if (!g_announced && (s.sceneWorkspaceOpen || s.sceneStudioCam)) {
+        g_announced = true;
+        if (g_items.empty() && !newestPath().empty())
+            pushToast("Scene backup found: File > Load Last Autosave");
+    }
+    if (!s.sceneAutosave) { g_pendingReason = nullptr; return; }
+
+    // A blocked crash means the game may be unstable: back up immediately.
+    const uint32_t rec = SL::recoveredTotal();
+    if (rec != g_seenRecovered) { g_seenRecovered = rec; request("crashblock"); }
+
+    if (g_lastSaveMs == 0) g_lastSaveMs = now;   // first interval starts when the scene is first ticked
+    const uint64_t interval = (uint64_t)std::clamp(s.sceneAutosaveMin, 1, 30) * 60000ull;
+    if (!g_pendingReason && now - g_lastSaveMs >= interval) g_pendingReason = "timer";
+    if (!g_pendingReason || now < g_failUntilMs) return;
+    // Wait for in-flight spawns so we don't save half-placed entities (crash backups don't wait).
+    if (spawner::getSceneSpawnQueueCount() > 0 && std::strcmp(g_pendingReason, "crashblock") != 0) return;
+
+    const char* why = g_pendingReason;
+    g_pendingReason = nullptr;
+    g_lastSaveMs = now;
+    const int r = saveNow(s, why);
+    if (r < 0 && sceneHasContent()) g_failUntilMs = now + 30000;   // disk trouble: back off
+    if (r > 0 && std::strcmp(why, "crashblock") == 0) pushToast("Crash blocked - scene backed up to _autosave");
+}
+} // namespace autosave
+
+// Starts the paced scenario scan on one actor (the tick drives it). Returns false if nothing to scan.
+static bool startScenarioScan(SceneItem& actor, ShadesState& s) {
+    if ((actor.kind != 1 && actor.kind != 2) || !actor.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(actor.ent)) return false;
+    if (FG_SCOPE(s.sceneAutosave); s.sceneAutosave && !g_scenScan.active) autosave::saveNow(s, "prescan");   // scans are the riskiest jobs
+    SceneItem* sel = &actor;
+    g_scenScan.candidates.clear();
+    buildScenarioCandidatesForActor(*sel, s.sceneScenSearch, g_scenScan.candidates);
+    if (g_scenScan.candidates.empty()) {
+        pushToast("No scenarios match current search filter");
+        return false;
+    }
+    g_scenScan.active        = true;
+    g_scenScan.uid           = sel->uid;
+    g_scenScan.hash32        = sel->hash32;
+    g_scenScan.kind          = sel->kind;
+    g_scenScan.label         = sel->label;
+    g_scenScan.wasFrozen     = sel->frozen;
+    g_scenScan.curPos        = 0;
+    g_scenScan.waitTicks     = 0;
+    g_scenScan.gapTicks      = kTaskGapTicks;
+    g_scenScan.nextAt        = GetTickCount64() + kTaskGapMs;
+    g_scenScan.activeScHash  = 0u;
+    g_scenScan.activeRealIdx = -1;
+    g_scenScan.found.clear();
+    g_scenScan.skippedBlack = 0;
+    g_scenScan.exiting      = false;
+    g_pendingScen.active = false;
+    {
+        // Start from a clean task tree, unarmed (weapon-holding peds swap props during scenarios).
+        E::ScriptCtxGuard ctx;
+        FW::CLEAR_PED_TASKS_IMMEDIATELY(Ped(sel->ent));
+        if (sel->kind == 1) N::WEAPON::SET_CURRENT_PED_WEAPON(Ped(sel->ent), joaat("WEAPON_UNARMED"), true);
+    }
+    SL::event("SCEN-SCAN", "start: %zu candidates on '%s'", g_scenScan.candidates.size(), sel->label.c_str());
+    pushToast("Scanning " + std::to_string(g_scenScan.candidates.size()) + " scenarios on " + sel->label + "...");
+    return true;
+}
+
 void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
     (void)veh;
     if (!playerPed.valid()) return;
+    SL::PhaseScope tickPhase(SL::Role::Script, "scene.tick");
+    logSceneStateChanges(s);
+    if (g_envRefreezeTicks > 0 && --g_envRefreezeTicks == 0) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_state.freezeClock = true;
+    }
 
     const float dt = 0.016f;
     if (g_scenarioCooldownTicks > 0) --g_scenarioCooldownTicks;
-    if (g_speakCooldownTicks > 0)    --g_speakCooldownTicks;
+
+    // Studio Water & Waves: applies while the workspace / studio cam is in use, restores itself afterwards
+    // (runs before the closed-and-empty early-out so closing the workspace always restores the ocean).
+    waterfx::tick(s);
 
     // Zero-overhead fast early-out when Scene Studio is completely closed and empty!
     if (g_items.empty() && !s.sceneWorkspaceOpen && !s.sceneStudioCam && !g_prevStudioCam &&
-        !g_voiceScan.active && !g_scenScan.active && !g_seqPlaying &&
+        !g_voiceScan.active && !g_scenScan.active && !g_seqPlaying && !g_speak.active &&
         spawner::getSceneSpawnQueueCount() == 0 &&
         std::fabs(s.sceneSlowMo - 1.0f) <= 0.02f && std::fabs(g_prevSlowMo - 1.0f) <= 0.02f)
     {
+        if (fxvol::anyActive()) fxvol::stopAll();   // scene emptied: no orphan fog loops / PP timecycle
         snap.sceneActive = false;
         snap.sceneActorCount = 0;
         snap.sceneVehCount = 0;
@@ -2333,11 +3543,15 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         return;
     }
 
+    SCENE_PHASE("scene.autosave");
+    autosave::tick(s);
+
     const auto& pad = g_studioPad.poll(dt);
     const bool menuOpen = g_menuOpen.load();
 
+    SCENE_PHASE("scene.0 idleCam");
     // 0. Idle Cinematic Camera Prevention while Scene Studio is enabled!
-    if (s.sceneDisableIdleCam && (s.sceneWorkspaceOpen || s.sceneStudioCam)) {
+    if (FG_SCOPE(s.sceneDisableIdleCam); s.sceneDisableIdleCam && (s.sceneWorkspaceOpen || s.sceneStudioCam)) {
         const bool idleCamNow = X::isCinematicIdleCamRendering();
         if (idleCamNow || (++g_idleCamTickDiv >= 15)) {
             g_idleCamTickDiv = 0;
@@ -2349,6 +3563,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.1 prune+settle");
     // 1. Prune deleted/despawned live entities, complete 4-tick ground-settle & process deferred Blueprint attachments!
     bool outlinerDirty = false;
     const bool doScaleDriftCheck = (++g_scaleCheckTick >= 15);
@@ -2390,24 +3605,27 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                         it.actorSetupPending = false;
                         applyActorSetup(it, playerPed, g_actionLive && !it.frozen);
                     }
-                    if (!it.fragBroken && (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
-                        E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
-                    }
+                    if (itemHasScale(it)) applyItemScale(it);
                     outlinerDirty = true;
                 }
-            } else if (doScaleDriftCheck && !it.fragBroken &&
-                       (std::fabs(it.scaleXY - 1.0f) > 0.005f || std::fabs(it.scaleZ - 1.0f) > 0.005f)) {
-                // Keep native scale intact if vehicle/prop physics rebuilt its transform matrix (throttled every 15 ticks!)
-                float curXY = 1.0f, curZ = 1.0f;
-                if (E::rage::getEntityScaleNative(it.ent, curXY, curZ)) {
-                    if (std::fabs(curXY - it.scaleXY) > 0.02f || std::fabs(curZ - it.scaleZ) > 0.02f) {
-                        E::rage::setEntityScaleNative(it.ent, it.scaleXY, it.scaleZ, (it.kind == 1 || it.kind == 2));
+            } else {
+                // Resized vehicles: locked doors + scale parked while occupied (cheap unless resized)
+                if (it.kind == 0 && (it.scaleDoorLock || it.scaleHeld || itemHasScale(it)))
+                    guardResizedVehicle(it, doScaleDriftCheck);
+                if (doScaleDriftCheck && !it.fragBroken && !it.scaleHeld && itemHasScale(it)) {
+                    // Keep native scale intact if vehicle/prop physics rebuilt its transform matrix (throttled every 15 ticks!)
+                    float curXY = 1.0f, curZ = 1.0f;
+                    if (E::rage::getEntityScaleNative(it.ent, curXY, curZ)) {
+                        if (std::fabs(curXY - it.scaleXY) > 0.02f || std::fabs(curZ - it.scaleZ) > 0.02f) {
+                            applyItemScale(it);
+                        }
                     }
                 }
             }
         }
     }
 
+    SCENE_PHASE("scene.1b deferredAttach");
     // 1b. Process deferred Blueprint attachments (from Auto-Attach on Place, Blueprint Clone & .shades.json Load!)
     for (auto& it : g_items) {
         if (!it.attachPending || it.parentUid <= 0) continue;
@@ -2451,8 +3669,8 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         rebuildOutlinerLocked();
     }
 
+    SCENE_PHASE("scene.2 emotes");
     // 2. Drive pending emote animations on scene actors (INSIDE ScriptCtxGuard so anim dict loads & plays!)
-    constexpr int kEmCnt = (int)(sizeof(data::kEmotePresets) / sizeof(data::kEmotePresets[0]));
     bool anyPendingAnim = false;
     for (const auto& it : g_items) if (it.animPending) { anyPendingAnim = true; break; }
     if (anyPendingAnim) {
@@ -2460,14 +3678,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         if (ctx.active()) {
             for (auto& it : g_items) {
                 if (it.animPending && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent)) {
-                    int ei = std::clamp(it.animIdx >= 0 ? it.animIdx : 0, 0, kEmCnt - 1);
-                    const auto& em = data::kEmotePresets[ei];
+                    const ActorAnim em = resolveActorAnim(it);
                     if (N::STREAMING::HAS_ANIM_DICT_LOADED(em.dictHash)) {
                         Ped ped(it.ent);
                         it.frozen = false;
                         N::ENTITY::FREEZE_ENTITY_POSITION(ped, false);
-                        N::PED::CLEAR_PED_TASKS(ped, false);
-                        N::PED::TASK_PLAY_ANIM(ped, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, 1ull, 0.0f, 1.0f);
+                        FW::CLEAR_PED_TASKS(ped, false);
+                        FW::TASK_PLAY_ANIM(ped, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, em.flags, 0.0f, 1.0f);
                         it.animPending = false;
                         pushToast(it.label + " performing: " + em.label);
                     } else {
@@ -2484,6 +3701,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.2b voiceScan");
     // 2b. Paced async per-NPC voice scanner (max 4 misses/tick, 4-tick audio-thread drain after every hit!)
     if (g_voiceScan.active) {
         constexpr int kSpCnt = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
@@ -2506,13 +3724,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     params.priority = 1;
                     params.flags[4] = 2;
                     params.field40 = 0x102;
-                    bool ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                    bool ok = FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
                     if (ok) {
                         if (g_voiceScan.found.empty()) {
                             // Read-only SEH snapshot right while a verified speech line is active on this ped!
                             if (void* pPtr = E::rage::resolveEntityPtr(target->ent)) {
                                 E::rage::PedSpeechProbe sp{};
-                                if (E::rage::probePedSpeechEntity(pPtr, sp)) {
+                                if (SR::probePedSpeechEntity(pPtr, sp)) {
                                     char pBuf[320]{};
                                     E::rage::formatPedSpeechProbe(sp, pBuf, sizeof(pBuf));
                                     char logBuf[420]{};
@@ -2525,7 +3743,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                             }
                         }
                         g_voiceScan.found.push_back(i);
-                        N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(ped, 0);
+                        FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(ped, 0);
                         g_voiceScan.drainTicks = 4; // Wait 4 ticks (~65ms) so audio thread frees wave slot cleanly!
                         break;
                     }
@@ -2548,14 +3766,100 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
-    // 2c. Paced async Per-Actor Scenario Compatibility Scanner (tests 1 scenario every 3 ticks -> zero frame lag!)
+    SCENE_PHASE("scene.2b2 speakNow");
+    if (g_speak.active) {
+        if (g_speak.drainTicks > 0) {
+            --g_speak.drainTicks;
+        } else if (GetTickCount64() >= g_speak.notBefore) {
+            g_speak.active = false;
+            g_lastSpeakDoneMs = GetTickCount64();
+            SceneItem* t = findItemByUid(g_speak.uid);
+            if (!t || t->kind != 1 || !t->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(t->ent)) {
+                SL::crumb("speak.targetGone", g_speak.uid);
+            } else {
+                const auto& sp = data::kAmbientSpeechLines[g_speak.bankIdx];
+                Ped ped(t->ent);
+                bool ok = false, fellBackToAuto = false;
+                int attempts = 0;
+                {
+                    E::ScriptCtxGuard ctx;
+                    if (ctx.active()) {
+                        // Ordered fallbacks, de-duplicated, at most 3 PLAY calls (misses are cheap; the voice
+                        // scanner does 8 per tick). No STOP here — that already happened ticks ago.
+                        struct Try { int take; uint32_t params; };
+                        Try tries[3];
+                        int n = 0;
+                        const uint32_t styleHash = joaat(kSpeechStyleParams[g_speak.styleIdx]);
+                        const uint32_t forceHash = joaat("SPEECH_PARAMS_FORCE");
+                        tries[n++] = { g_speak.takeReq, styleHash };
+                        if (g_speak.takeReq > 0)   tries[n++] = { 0, styleHash };
+                        if (styleHash != forceHash) tries[n++] = { 0, forceHash };
+                        for (int i = 0; i < n && !ok; ++i) {
+                            N::AUDIO::AmbientSpeechParams params{};
+                            params.speechNameHash   = joaat(sp.value);
+                            params.variation        = tries[i].take;   // 0 = Auto, 1..20 = specific take
+                            params.speechParamsHash = tries[i].params;
+                            params.priority = 1;
+                            params.flags[4] = 2;
+                            params.field40  = 0x102;
+                            ++attempts;
+                            ok = FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
+                            if (ok && i > 0 && g_speak.takeReq > 0) fellBackToAuto = true;
+                        }
+                    }
+                }
+                SL::crumb("speak.played", ok ? 1 : 0, attempts);
+                if (ok) {
+                    g_speakFailStreak = 0;
+                    std::string takeTag = (g_speak.takeReq == 0 || fellBackToAuto)
+                        ? (fellBackToAuto ? " [Auto fallback]" : " [Auto]")
+                        : (" [Take #" + std::to_string(g_speak.takeReq) + "]");
+                    pushToast(t->label + ": " + sp.label + takeTag);
+                } else {
+                    ++g_speakFailStreak;
+                    pushToast(std::string("'") + sp.label + "' didn't play on " + t->label +
+                              (g_speakFailStreak >= 2 ? " — try another line or SCAN VOICE" : " — line may be busy, try again"));
+                }
+            }
+        }
+    }
+
+    SCENE_PHASE("scene.2c scenarioScan");
+    // 2c. Paced async per-actor scenario compatibility scanner.
+    //   START candidate -> wait (4 ticks & 120ms) -> verify -> CLEAR -> gap (6 ticks & 120ms) -> next.
+    //   CLEAR and START never happen in the same frame (that crashed a game AI worker thread).
+    if (g_pendingScen.active) {
+        SceneItem* t = findItemByUid(g_pendingScen.uid);
+        if (!t || (t->kind != 1 && t->kind != 2) || !t->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(t->ent)) {
+            g_pendingScen.active = false;
+        } else if (g_pendingScen.gapTicks > 0) {
+            --g_pendingScen.gapTicks;
+        } else if (GetTickCount64() >= g_pendingScen.notBefore) {
+            g_pendingScen.active = false;
+            E::ScriptCtxGuard ctx;
+            if (ctx.active()) {
+                SL::RiskScope risk("scenario", g_pendingScen.scHash, "Apply Scenario");
+                FW::TASK_START_SCENARIO_IN_PLACE(Ped(t->ent), g_pendingScen.scHash, -1, true);
+            }
+            SL::crumb("scenario.start", t->uid);
+        }
+    }
+    if (!g_scenScan.active && !g_scenScanQueue.empty() && !g_voiceScan.active && !g_speak.active) {
+        const int nextUid = g_scenScanQueue.front();
+        g_scenScanQueue.erase(g_scenScanQueue.begin());
+        if (SceneItem* nx = findItemByUid(nextUid)) startScenarioScan(*nx, s);
+    }
     if (g_scenScan.active) {
         SceneItem* target = findItemByUid(g_scenScan.uid);
+        const ULONGLONG nowMs = GetTickCount64();
         if (!target || (target->kind != 1 && target->kind != 2) || !target->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(target->ent)) {
             g_scenScan.active = false;
+            SL::clearRiskNote();
         } else if (g_scenScan.waitTicks > 0) {
-            --g_scenScan.waitTicks;
-            if (g_scenScan.waitTicks == 0) {
+            if (g_scenScan.waitTicks > 1) {
+                --g_scenScan.waitTicks;
+            } else if (nowMs >= g_scenScan.nextAt) {
+                g_scenScan.waitTicks = 0;
                 Ped ped(target->ent);
                 bool accepted = X::isPedUsingScenarioHash(ped, g_scenScan.activeScHash) ||
                                 X::isPedUsingAnyScenario(ped, false) ||
@@ -2566,29 +3870,68 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     }
                 }
                 {
+                    // Graceful clear: the task aborts itself on the AI worker's next update. Ripping it out with
+                    // CLEAR_PED_TASKS_IMMEDIATELY left worker threads reading the freed task (2026-12-08 crash,
+                    // READ 0xFFFFFFFFFFFFFFFF on a game worker ~0.5s after an immediate clear).
                     E::ScriptCtxGuard ctx;
-                    N::PED::CLEAR_PED_TASKS_IMMEDIATELY(ped);
+                    FW::CLEAR_PED_TASKS(ped, false);
                 }
                 g_scenScan.activeRealIdx = -1;
-                g_scenScan.activeScHash = 0u;
+                g_scenScan.exiting      = true;
+                g_scenScan.exitDeadline = nowMs + 700;
             }
+        } else if (g_scenScan.exiting) {
+            Ped ped(target->ent);
+            const bool still = X::isPedUsingAnyScenario(ped, false) || X::isPedActiveInScenario(ped, false);
+            if (!still || nowMs >= g_scenScan.exitDeadline) {
+                if (still) {
+                    // Exit animation is taking too long: hard clear as a fallback (rare), then the normal gap.
+                    E::ScriptCtxGuard ctx;
+                    FW::CLEAR_PED_TASKS_IMMEDIATELY(ped);
+                    SL::crumb("scenScan.hardClear", (int)g_scenScan.activeScHash);
+                }
+                g_scenScan.exiting  = false;
+                g_scenScan.activeScHash = 0u;
+                g_scenScan.gapTicks = kTaskGapTicks;
+                g_scenScan.nextAt   = nowMs + kTaskGapMs;
+            }
+        } else if (g_scenScan.gapTicks > 0) {
+            --g_scenScan.gapTicks;
+        } else if (nowMs < g_scenScan.nextAt) {
+            // still inside the post-CLEAR gap
         } else if (g_scenScan.curPos < static_cast<int>(g_scenScan.candidates.size())) {
+            SL::clearRiskNote();   // previous candidate survived start + exit + gap
             int realIdx = g_scenScan.candidates[g_scenScan.curPos++];
             uint32_t scHash = 0u;
             std::string scName;
-            if (meta_tuning::getSelectedScenario(realIdx, scHash, scName) && scHash != 0u) {
+            auto& tested = g_actorScenTested[g_scenScan.hash32];
+            if (tested.count(realIdx)) {
+                // already tried on this model in an earlier scan -> result is in the cache
+            } else if (meta_tuning::getSelectedScenario(realIdx, scHash, scName) && scHash != 0u &&
+                       SL::isBlacklisted("scenario", scHash)) {
+                tested.insert(realIdx);
+                ++g_scenScan.skippedBlack;
+            } else if (scHash != 0u) {
+                tested.insert(realIdx);
                 Ped ped(target->ent);
-                N::ENTITY::FREEZE_ENTITY_POSITION(ped, false);
+                bool started = false;
                 {
                     E::ScriptCtxGuard ctx;
-                    N::PED::CLEAR_PED_TASKS_IMMEDIATELY(ped);
                     if (ctx.active()) {
-                        N::PED::TASK_START_SCENARIO_IN_PLACE(ped, scHash, -1, false);
+                        // Note stays set until this candidate's exit + gap are done: if the game freezes or a
+                        // worker thread crashes in that window, this scenario gets blacklisted.
+                        SL::setRiskNote("scenario", scHash, scName.c_str());
+                        FW::TASK_START_SCENARIO_IN_PLACE(ped, scHash, -1, false);
+                        started = true;
                     }
                 }
-                g_scenScan.activeRealIdx = realIdx;
-                g_scenScan.activeScHash  = scHash;
-                g_scenScan.waitTicks     = 3; // Wait 3 ticks (~48ms) for RAGE task tree to accept or reject!
+                if (started) {
+                    SL::crumb("scenScan.try", g_scenScan.curPos, (int)scHash);
+                    g_scenScan.activeRealIdx = realIdx;
+                    g_scenScan.activeScHash  = scHash;
+                    g_scenScan.waitTicks     = 4;
+                    g_scenScan.nextAt        = nowMs + 120;
+                }
             }
         } else {
             // Scan complete — merge verified results into hash32 cache & restore actor freeze state!
@@ -2604,15 +3947,19 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             syncActorScenarioLabelsLocked(g_scenScan.hash32, s.sceneScenSearch);
             s.sceneActorScenIdx = 0;
             g_scenScan.active = false;
-            pushToast("Scenario Scan: " + std::to_string(g_scenScan.found.size()) + "/" +
-                      std::to_string(g_scenScan.candidates.size()) + " compatible on " + g_scenScan.label + "!");
+            SL::clearRiskNote();
+            SL::event("SCEN-SCAN", "done: %zu new hits, %zu compatible total on '%s' (%d blacklisted skipped)",
+                      g_scenScan.found.size(), cached.size(), g_scenScan.label.c_str(), g_scenScan.skippedBlack);
+            pushToast("Scenario Scan: " + std::to_string(cached.size()) + " compatible on " + g_scenScan.label +
+                      (g_scenScan.skippedBlack > 0 ? " (" + std::to_string(g_scenScan.skippedBlack) + " unsafe skipped)" : std::string("")));
         }
     }
 
+    SCENE_PHASE("scene.3 fxEmitters");
     // 3. Drive anchored PTFX Pyro Emitters (kind == 4)
     constexpr int kOsCnt = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
     for (auto& it : g_items) {
-        if (it.kind == 4) {
+        if (it.kind == 4 && it.fxType == 0) {
             const auto& os = data::kPtfxOneShots[std::clamp(it.fxPresetIdx, 0, kOsCnt - 1)];
             X::requestNamedPtfxAsset(os.assetHash);
             it.fxAccum += dt;
@@ -2623,6 +3970,10 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.3b fxVolumes");
+    fxvol::tick();   // BETA: point lights, fog volumes, post-process zones
+
+    SCENE_PHASE("scene.4 slowMo");
     // 4. Studio Slow-Mo Preview (yield cleanly if user sets it back to 1.0x)
     if (std::fabs(s.sceneSlowMo - 1.0f) > 0.02f) {
         N::WORLD::SET_TIME_SCALE(std::clamp(s.sceneSlowMo, 0.1f, 1.0f));
@@ -2632,8 +3983,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         g_prevSlowMo = 1.0f;
     }
 
+    SCENE_PHASE("scene.5 studioCam");
     // 5. Studio FreeCam (KB + Full XInput Controller + Quick-Place / Select / Freeze shortcuts!)
-    if (s.sceneStudioCam) {
+    if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
         if (!g_prevStudioCam) {
             g_savedPlayerPos = pPos;
             g_hasSavedPlayerPos = true;
@@ -2718,23 +4070,36 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             }
         }
 
+        if (!isFiniteVec3(g_studioCamPos)) {
+            SL::event("STUDIO-CAM", "camera position became invalid — reset to player");
+            g_studioCamPos = Vec3{ pPos.x, pPos.y, pPos.z + 2.5f };
+        }
         N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0.0f, 0.0f, 0.0f });
-        N::ENTITY::SET_ENTITY_VISIBLE(playerPed, false);
-        N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(playerPed, false, false);
-        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(playerPed, g_studioCamPos);
+        // Never drag a ped that is seated in a vehicle around every tick: focus alone streams the world.
+        if (!N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) {
+            N::ENTITY::SET_ENTITY_VISIBLE(playerPed, false);
+            N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(playerPed, false, false);
+            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(playerPed, g_studioCamPos);
+        }
     } else if (g_prevStudioCam) {
         N::STREAMING::CLEAR_FOCUS();
         N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, false);
         if (!s.invisiblePlayer && !s.freeCamEnabled) N::ENTITY::SET_ENTITY_VISIBLE(playerPed, true);
         if (!s.noCollisionPlayer && !s.freeCamEnabled) N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(playerPed, true, true);
-        if (g_hasSavedPlayerPos) {
+        if (g_hasSavedPlayerPos && !N::PED::IS_PED_IN_ANY_VEHICLE(playerPed) && isFiniteVec3(g_savedPlayerPos)) {
             N::ENTITY::SET_ENTITY_COORDS(playerPed, snapToGround(g_savedPlayerPos));
         }
         g_camGliding = false;
         g_prevStudioCam = false;
     }
 
+    SCENE_PHASE("scene.6 selectedTransform");
     // 6. Live Selected Item Transform (Ultra-Fine XYZ Offset Bars + Pitch/Roll/Yaw + Blueprint Bone/Col Sync!)
+    if (g_seqResyncSel && ++g_seqResyncDiv >= 6) {   // Sequencer drove the selected item: refresh the sliders
+        g_seqResyncDiv = 0;
+        g_seqResyncSel = false;
+        g_lastSelectedUid = -1;
+    }
     syncSelectedToUiState(s);
     if (SceneItem* sel = getSelectedItem(s)) {
         bool posDirty = std::fabs(s.sceneEditOffX - g_lastEditOffX) > 0.0005f ||
@@ -2789,7 +4154,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     // Always re-apply rotation alongside position so RAGE keeps Pitch/Roll/Yaw exact!
                     applyEntityTransform(*sel, posDirty || bpAttachDirty, true);
                 } else if (scaleDirty && !sel->fragBroken) {
-                    E::rage::setEntityScaleNative(sel->ent, sel->scaleXY, sel->scaleZ, (sel->kind == 1 || sel->kind == 2));
+                    applyItemScale(*sel); // occupied resized vehicle: guardResizedVehicle explains once
                 }
                 if (flgDirty) {
                     if (sel->parentUid == 0) N::ENTITY::FREEZE_ENTITY_POSITION(sel->ent, sel->frozen);
@@ -2889,7 +4254,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 if (livDirty && sel->kind == 0) {
                     sel->vehLivery = std::clamp(static_cast<int>(std::round(s.sceneEditVehLivery)), 0, 24);
                     s.sceneEditVehLivery = static_cast<float>(sel->vehLivery);
-                    E::rage::vehSetLiveryByte(ShviGuid{ sel->ent.lo, sel->ent.hi }, sel->vehLivery);
+                    SR::vehSetLiveryByte(ShviGuid{ sel->ent.lo, sel->ent.hi }, sel->vehLivery);
                 }
 
                 g_lastEditVisible    = s.sceneEditVisible;
@@ -2907,7 +4272,39 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 g_lastEditVehLivery  = s.sceneEditVehLivery;
             }
         }
-        if (sel->kind == 4) {
+        if (sel->kind == 4 && sel->fxType != 0) {
+            const FxEditSnap cur = captureFxEdit(s);
+            if (cur != g_lastFxEdit) {
+                g_lastFxEdit = cur;
+                if (sel->fxType == 1) {
+                    sel->fxColor[0] = std::clamp(cur.r, 0.0f, 1.0f);
+                    sel->fxColor[1] = std::clamp(cur.g, 0.0f, 1.0f);
+                    sel->fxColor[2] = std::clamp(cur.b, 0.0f, 1.0f);
+                    sel->fxRange = std::clamp(cur.range, 0.5f, 60.0f);
+                    sel->fxIntensity = std::clamp(cur.intensity, 0.0f, 40.0f);
+                } else if (sel->fxType == 2) {
+                    const int fi = std::clamp(cur.fogIdx, 0, kLoopFxPresetCount - 1);
+                    if (fi != sel->fxPresetIdx) sel->label = std::string(loopFxPrefix(fi)) + kFogPresets[fi].label;
+                    sel->fxPresetIdx = fi;
+                    sel->fxScale = std::clamp(cur.scale, 0.1f, 10.0f);
+                    sel->fxStrength = std::clamp(cur.strength, 0.0f, 1.0f);
+                } else if (sel->fxType == 3) {
+                    if (shades::sdata::isWorldReady() && !shades::sdata::timecycles().empty()) {
+                        const auto& tcs = shades::sdata::timecycles();
+                        const int ti = std::clamp(cur.tcIdx, 0, (int)tcs.size() - 1);
+                        if (tcs[ti].hash != sel->fxTcHash) {
+                            sel->fxTcHash = tcs[ti].hash;
+                            sel->label = "PP Zone: " + tcs[ti].name;
+                        }
+                    }
+                    sel->fxExtent = Vec3{ std::clamp(cur.ex, 0.5f, 200.0f), std::clamp(cur.ey, 0.5f, 200.0f), std::clamp(cur.ez, 0.5f, 100.0f), 0.0f };
+                    sel->fxFeather = std::clamp(cur.feather, 0.0f, 50.0f);
+                    sel->fxStrength = std::clamp(cur.strength, 0.0f, 1.0f);
+                }
+                rebuildOutlinerLocked();
+            }
+        }
+        if (sel->kind == 4 && sel->fxType == 0) {
             bool fxDirty = (s.sceneEditFxPresetIdx != g_lastEditFxPreset) ||
                            (std::fabs(s.sceneEditFxScale - g_lastEditFxScale) > 0.05f) ||
                            (std::fabs(s.sceneEditFxPulse - g_lastEditFxPulse) > 0.02f);
@@ -2925,8 +4322,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.7 outliner+gizmo");
     // 7. Outliner Blueprint Drag-and-Drop Bridge + Cached Tree-Grouped Outliner + 3D Gizmo
-    if (s.sceneBpDragPending) {
+    if (FG_SCOPE(s.sceneBpDragPending); s.sceneBpDragPending) {
         s.sceneBpDragPending = false;
         int srcUid = s.sceneBpDragSrcUid;
         int dstUid = s.sceneBpDragDstUid;
@@ -2988,7 +4386,10 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             if (it.kind == 1 || it.kind == 2) {
                 std::snprintf(row.roleTag, sizeof(row.roleTag), "%s", kRoleShort[std::clamp(it.roleIdx, 0, 7)]);
             } else if (it.kind == 4) {
-                std::snprintf(row.roleTag, sizeof(row.roleTag), "%.1fx/%.1fs", it.fxScale, it.fxPulseSec);
+                if (it.fxType == 1)      std::snprintf(row.roleTag, sizeof(row.roleTag), "LIGHT %.0fm", it.fxRange);
+                else if (it.fxType == 2) std::snprintf(row.roleTag, sizeof(row.roleTag), "%s %.1fx", isWaterFxPreset(it.fxPresetIdx) ? "WATER" : "FOG", it.fxScale);
+                else if (it.fxType == 3) std::snprintf(row.roleTag, sizeof(row.roleTag), "PP ZONE");
+                else std::snprintf(row.roleTag, sizeof(row.roleTag), "%.1fx/%.1fs", it.fxScale, it.fxPulseSec);
             }
             return row;
         };
@@ -3040,13 +4441,14 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         ? static_cast<float>(g_seqKeyframes.size() - 1) * static_cast<float>(std::clamp(s.sceneSeqDurPerKf, 1, 20))
         : 0.0f;
 
+    SCENE_PHASE("scene.8 sequencer");
     // Scene Studio 2.0: Catmull-Rom Camera Spline Sequencer Playback
     if (g_seqPlaying && s.sceneStudioCam && g_seqKeyframes.size() >= 2) {
         float segDur = static_cast<float>(std::clamp(s.sceneSeqDurPerKf, 1, 20));
         float totalDur = segDur * static_cast<float>(g_seqKeyframes.size() - 1);
         g_seqPlayTime += 0.0167f;
         if (g_seqPlayTime >= totalDur) {
-            if (s.sceneSeqLoop) g_seqPlayTime = std::fmod(g_seqPlayTime, std::max(0.1f, totalDur));
+            if (FG_SCOPE(s.sceneSeqLoop); s.sceneSeqLoop) g_seqPlayTime = std::fmod(g_seqPlayTime, std::max(0.1f, totalDur));
             else { g_seqPlayTime = totalDur; g_seqPlaying = false; }
         }
         Vec3 spPos{}; float spYaw = 0.0f, spPitch = 0.0f;
@@ -3057,13 +4459,14 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.9 gizmoDrag");
     // Scene Studio 2.0: Consume interactive mouse 3D Gizmo Drag deltas
     if (SceneItem* dragSel = getSelectedItem(s)) {
         if (std::fabs(s.sceneDragDeltaX) > 0.0001f || std::fabs(s.sceneDragDeltaY) > 0.0001f ||
             std::fabs(s.sceneDragDeltaZ) > 0.0001f || std::fabs(s.sceneDragRotYaw) > 0.001f) {
             pushUndoSnapshot(*dragSel);
             Vec3 delta{ s.sceneDragDeltaX, s.sceneDragDeltaY, s.sceneDragDeltaZ };
-            if (s.sceneLocalSpace) {
+            if (FG_SCOPE(s.sceneLocalSpace); s.sceneLocalSpace) {
                 float yr = dragSel->stagedRot.z * kDeg2Rad;
                 float cy = std::cos(yr), sy = std::sin(yr);
                 Vec3 localD{ delta.x * cy - delta.y * sy, delta.x * sy + delta.y * cy, delta.z };
@@ -3089,8 +4492,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
     }
 
+    SCENE_PHASE("scene.10 viewportClick");
     // Scene Studio 2.0: Consume Viewport Click-to-Select (projects every placed entity to screen)
-    if (s.sceneViewportClickPending) {
+    if (FG_SCOPE(s.sceneViewportClickPending); s.sceneViewportClickPending) {
         s.sceneViewportClickPending = false;
         float vpClick[16]{};
         if (shviGetRenderViewProj(vpClick) && !g_items.empty()) {
@@ -3138,7 +4542,22 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         std::snprintf(snap.sceneActiveBpLabel, sizeof(snap.sceneActiveBpLabel), "None");
     }
 
+    SCENE_PHASE("scene.11 selectionHud");
     SceneItem* selItem = getSelectedItem(s);
+    snap.sceneSelHash = selItem ? selItem->hash32 : 0u;
+    {   // Asset deck pick for the preview card (cheap lookup, refreshed every 6 ticks)
+        static int s_deckDiv = 0;
+        static uint32_t s_deckHash = 0; static int s_deckKind = -1; static std::string s_deckLbl;
+        if (++s_deckDiv >= 6) {
+            s_deckDiv = 0;
+            s_deckKind = -1; s_deckHash = 0; s_deckLbl.clear();
+            const int k = s.scenePlaceKindIdx;
+            if (k >= 0 && k <= 3 && spawner::getSelectedSpawnerModel(k, s, s_deckHash, s_deckLbl)) s_deckKind = k;
+        }
+        snap.sceneDeckHash = s_deckHash;
+        snap.sceneDeckKind = s_deckKind;
+        std::snprintf(snap.sceneDeckLabel, sizeof(snap.sceneDeckLabel), "%s", s_deckLbl.c_str());
+    }
     if (selItem) {
         snap.sceneSelKind = selItem->kind;
         snap.sceneSelIsBpRoot = selItem->isBlueprintRoot;
@@ -3246,11 +4665,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     snap.sceneGizmoValid       = false;
     snap.sceneFxMarkers.clear();
 
+    SCENE_PHASE("scene.12 reticle+projection");
     if (showStudioOverlay && s.sceneShowReticle) {
         // Poll pending reticle probe
         if (g_reticleProbeHandle != 0) {
             ++g_reticleProbeAge;
-            int hit = 0; float hit4[4]{}, norm4[4]{}; Entity hitEnt{};
+            // Buffers deliberately oversized (8 floats): some RAGE builds write padded 3x8-byte vectors.
+            int hit = 0; alignas(16) float hit4[8]{}, norm4[8]{}; Entity hitEnt{};
             int status = N::SHAPETEST::GET_SHAPE_TEST_RESULT(g_reticleProbeHandle, &hit, hit4, norm4, &hitEnt, true);
             if (status == 2) {
                 Vec3 camPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
@@ -3324,6 +4745,20 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     fm.dist = vLen(vSub(it.stagedPos, camPosNow));
                     fm.selected = (selItem && selItem->uid == it.uid);
                     std::snprintf(fm.label, sizeof(fm.label), "%s", it.label.c_str());
+                    fm.fxType = std::clamp(it.fxType, 0, 3);
+                    if (fm.fxType == 2 && isWaterFxPreset(it.fxPresetIdx)) fm.fxType = 4;   // [WATER] beacon in the Studio UI
+                    fm.col[0] = it.fxColor[0]; fm.col[1] = it.fxColor[1]; fm.col[2] = it.fxColor[2];
+                    if (fm.fxType == 3 && fm.dist < 250.0f) {   // BETA PP zone wire box
+                        const float yr = it.stagedRot.z * kDeg2Rad;
+                        const float c = std::cos(yr), sn = std::sin(yr);
+                        const float ex = std::max(0.25f, it.fxExtent.x), ey = std::max(0.25f, it.fxExtent.y), ez = std::max(0.25f, it.fxExtent.z);
+                        fm.boxValid = true;
+                        for (int k = 0; k < 8 && fm.boxValid; ++k) {
+                            const float lx = (k & 1) ? ex : -ex, ly = (k & 2) ? ey : -ey, lz = (k & 4) ? ez : -ez;
+                            const Vec3 wp{ it.stagedPos.x + lx * c - ly * sn, it.stagedPos.y + lx * sn + ly * c, it.stagedPos.z + lz, 0.0f };
+                            if (!worldToScreenNorm(vp, wp, fm.bx[k], fm.by[k])) fm.boxValid = false;
+                        }
+                    }
                     snap.sceneFxMarkers.push_back(fm);
                 }
             }
@@ -3349,7 +4784,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     // Project 3D XYZ axis gizmo handles (World or Entity Local space!)
                     float arm = (selItem->kind == 0) ? 2.2f : 1.25f;
                     Vec3 axX{ arm, 0.0f, 0.0f }, axY{ 0.0f, arm, 0.0f }, axZ{ 0.0f, 0.0f, arm };
-                    if (s.sceneLocalSpace) {
+                    if (FG_SCOPE(s.sceneLocalSpace); s.sceneLocalSpace) {
                         float yr = selItem->stagedRot.z * kDeg2Rad;
                         float cy = std::cos(yr), sy = std::sin(yr);
                         axX = Vec3{ arm * cy, arm * sy, 0.0f };
@@ -3366,7 +4801,24 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     }
 }
 
+static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading);
+
 bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
+    const char* nm = shades::actionName(act);
+    const bool isScene = (std::strncmp(nm, "Scene", 5) == 0);
+    if (!isScene) return handleActionImpl(act, s, playerPed, veh, pPos, pHeading);
+
+    // Log BEFORE running, so a hard crash inside the action still shows which action it was.
+    const SceneItem* sel = g_items.empty() ? nullptr : &g_items[std::clamp(s.sceneSelectedIdx, 0, (int)g_items.size() - 1)];
+    SL::event("ACTION", "%s | items=%zu sel=%s%s%s", nm, g_items.size(),
+        sel ? kindTag(sel->kind) : "none", sel ? " " : "", sel ? sel->label.c_str() : "");
+    SL::PhaseScope ph(SL::Role::Script, nm);
+    const bool handled = handleActionImpl(act, s, playerPed, veh, pPos, pHeading);
+    SL::crumb("scene.actionDone", static_cast<int>(act), handled ? 1 : 0);
+    return handled;
+}
+
+static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
     (void)veh;
     switch (act) {
         case ActionId::SceneOpenWorkspace:
@@ -3399,7 +4851,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 if (it.kind != 4 && it.ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it.ent)) {
                     N::ENTITY::FREEZE_ENTITY_POSITION(it.ent, s.sceneFrozen);
                     applyEntityTransform(it, true, true);
-                    if (it.kind == 1 || it.kind == 2) N::PED::CLEAR_PED_TASKS(Ped(it.ent));
+                    if (it.kind == 1 || it.kind == 2) FW::CLEAR_PED_TASKS(Ped(it.ent));
                     it.frozen = s.sceneFrozen;
                     ++moved;
                 }
@@ -3413,7 +4865,29 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneClearAll: {
             int n = (int)g_items.size();
             clearEntireScene();
+            // A cleared scene also drops its Water & Waves override (the ocean goes back to the World settings).
+            s.sceneWaterOn = false; s.sceneWaterLevel = 0.0f; s.sceneWaveLevel = -1.0f;
+            waterfx::restore(s);
+            {
+                std::lock_guard<std::mutex> lk(g_mutex);
+                g_state.sceneWaterOn = false; g_state.sceneWaterLevel = 0.0f; g_state.sceneWaveLevel = -1.0f;
+            }
             pushToast("Cleared scene (" + std::to_string(n) + " items removed)");
+            return true;
+        }
+
+        case ActionId::SceneWaterPlace:
+            placeWaterKit(s, pPos);
+            return true;
+
+        case ActionId::SceneWaterReset: {
+            s.sceneWaterOn = false; s.sceneWaterLevel = 0.0f; s.sceneWaveLevel = -1.0f;
+            waterfx::restore(s);
+            {
+                std::lock_guard<std::mutex> lk(g_mutex);
+                g_state.sceneWaterOn = false; g_state.sceneWaterLevel = 0.0f; g_state.sceneWaveLevel = -1.0f;
+            }
+            pushToast("Scene sea level & waves reset to the World settings");
             return true;
         }
 
@@ -3480,9 +4954,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (g_items[idx].spawnPending) {
                 spawner::cancelSceneSpawnByTag(delUid);
             }
-            if (g_items[idx].kind != 4 && g_items[idx].ent.valid()) {
-                deleteEntitySafe(g_items[idx].ent);
-            }
+            removeItemEntity(g_items[idx]);
             if (g_activeBpRootUid == delUid) g_activeBpRootUid = 0;
             // Detach any children referencing delUid cleanly at their live world coords
             detachAllChildrenOf(delUid);
@@ -3508,7 +4980,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 tp = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
             }
             Vec3 dst = Vec3{ tp.x, tp.y - 3.5f, tp.z + 1.5f };
-            if (s.sceneStudioCam) {
+            if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
                 g_studioCamPos = dst;
             } else {
                 N::ENTITY::SET_ENTITY_COORDS(playerPed, dst);
@@ -3625,6 +5097,10 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast("Select a live Vehicle in the Outliner");
                 return true;
             }
+            if (sceneVehicleRefusesPeds(*sel)) {
+                pushToast("Set " + sel->label + " back to 1.0x size first: resized vehicles crash the game when someone gets in");
+                return true;
+            }
             Vec3 vp = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
             SceneItem* bestActor = nullptr;
             float bestD2 = 60.0f * 60.0f;
@@ -3648,6 +5124,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
         case ActionId::SceneFxFireSelected: {
             SceneItem* sel = getSelectedItem(s);
             if (!sel || sel->kind != 4) { pushToast("Select an FX Emitter in the Outliner"); return true; }
+            if (sel->fxType != 0) { pushToast("Only Pyro emitters can be fired (lights / fog / PP zones run on their own)"); return true; }
             constexpr int kOsCnt2 = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
             const auto& os = data::kPtfxOneShots[std::clamp(sel->fxPresetIdx, 0, kOsCnt2 - 1)];
             ptfx_spooner::triggerBurstAtCoord(os.assetHash, os.effectHash, sel->stagedPos, sel->fxScale, 2, 0.5f);
@@ -3717,6 +5194,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             constexpr int kEmCnt = (int)(sizeof(data::kEmotePresets) / sizeof(data::kEmotePresets[0]));
             sel->animIdx = std::clamp(s.sceneActorAnimIdx, 0, kEmCnt - 1);
+            sel->libDict.clear();
+            sel->libClip.clear();
             sel->roleIdx = 7; // Dance / Perform Emote
             s.sceneActorRoleIdx = 7;
             s.sceneEditFrozen = false;
@@ -3740,18 +5219,24 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast("Voice scan already running — finishing in ~1s...");
                 return true;
             }
+            if (g_scenScan.active) {
+                pushToast("Wait for the scenario scan to finish (or stop it) first");
+                return true;
+            }
+            if (FG_SCOPE(s.sceneAutosave); s.sceneAutosave) autosave::saveNow(s, "prescan");
             // Start paced async voice scan (never floods GTA VI's audio speech slots!)
             g_voiceScan.active     = true;
             g_voiceScan.uid        = sel->uid;
             g_voiceScan.hash32     = sel->hash32;
             g_voiceScan.label      = sel->label;
             g_voiceScan.curIdx     = 0;
-            g_voiceScan.drainTicks = 2;
+            g_voiceScan.drainTicks = 6;   // let the audio thread release the slot STOP frees below
             g_voiceScan.found.clear();
+            g_speak.active = false;        // a scan supersedes a pending Speak Now
             g_voiceScan.found.reserve(32);
             {
                 E::ScriptCtxGuard ctx;
-                if (ctx.active()) N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(Ped(sel->ent), 0);
+                if (ctx.active()) FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(Ped(sel->ent), 0);
             }
             constexpr int kSpCnt = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
             pushToast("Scanning " + std::to_string(kSpCnt) + " voice lines on " + sel->label + "...");
@@ -3774,7 +5259,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 static int s_aniVocIdx = 0;
                 int vi = (s_aniVocIdx++) % 13;
                 void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
-                bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
+                bool okV = pedPtr && SR::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
                 pushToast(sel->label + (okV ? " vocal: " : " vocalized: ") + wardrobe_morphs::animalVocalLabels()[vi]);
                 return true;
             }
@@ -3782,58 +5267,26 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast("Wait ~1s — voice scan is finishing...");
                 return true;
             }
-            if (g_speakCooldownTicks > 0) {
-                return true; // 120ms safety guard so audio thread cleanly swaps speech slots
+            if (g_speak.active) {
+                return true;   // previous request still waiting for the audio slot (~0.15s)
             }
-            g_speakCooldownTicks = 8;
-            int validCnt = 0;
-            int bankIdx = resolveActorSpeechBankIdx(sel->hash32, s.sceneActorSpeechIdx, &validCnt);
-            const auto& sp = data::kAmbientSpeechLines[bankIdx];
-            const int styleIdx = std::clamp(s.sceneActorSpeechVar, 0, 6);
-            const int takeReq  = std::clamp(s.sceneActorSpeechTake, 0, 20);
-            Ped ped(sel->ent);
-            bool ok = false;
-            bool fellBackToAuto = false;
+            {
+                // Debounce: after a failure wait longer, so spamming a dead line can't hammer the audio system.
+                const ULONGLONG gap = (g_speakFailStreak >= 2) ? 1200ull : 350ull;
+                if (GetTickCount64() - g_lastSpeakDoneMs < gap) return true;
+            }
+            g_speak.uid        = sel->uid;
+            g_speak.bankIdx    = resolveActorSpeechBankIdx(sel->hash32, s.sceneActorSpeechIdx);
+            g_speak.styleIdx   = std::clamp(s.sceneActorSpeechVar, 0, 6);
+            g_speak.takeReq    = std::clamp(s.sceneActorSpeechTake, 0, 20);
+            g_speak.drainTicks = 6;                         // same drain the voice scanner uses after STOP
+            g_speak.notBefore  = GetTickCount64() + 150;    // and never faster than 150ms (high-FPS safe)
             {
                 E::ScriptCtxGuard ctx;
-                if (ctx.active()) {
-                    N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(ped, 0);
-                    N::AUDIO::AmbientSpeechParams params{};
-                    params.speechNameHash = joaat(sp.value);
-                    params.variation = takeReq; // 0 = Auto, 1..20 = specific variation take
-                    params.speechParamsHash = joaat(kSpeechStyleParams[styleIdx]);
-                    params.priority = 1;
-                    params.flags[4] = 2;
-                    params.field40 = 0x102;
-                    ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
-                    if (!ok && takeReq > 0) {
-                        // Safe fallback to Auto take if this ped has fewer variations than takeReq
-                        params.variation = 0;
-                        ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
-                        if (ok) fellBackToAuto = true;
-                    }
-                    if (!ok && styleIdx != 0) {
-                        params.variation = 0;
-                        params.speechParamsHash = joaat("SPEECH_PARAMS_FORCE");
-                        ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
-                        if (ok && takeReq > 0) fellBackToAuto = true;
-                    }
-                    if (!ok) {
-                        params.variation = 0;
-                        params.speechParamsHash = 0u;
-                        ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(ped, &params);
-                        if (ok && takeReq > 0) fellBackToAuto = true;
-                    }
-                }
+                if (ctx.active()) FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(Ped(sel->ent), 0);
             }
-            if (ok) {
-                std::string takeTag = (takeReq == 0 || fellBackToAuto)
-                    ? (fellBackToAuto ? " [Auto fallback]" : " [Auto]")
-                    : (" [Take #" + std::to_string(takeReq) + "]");
-                pushToast(sel->label + ": " + sp.label + takeTag);
-            } else {
-                pushToast(std::string("'") + sp.label + "' not in " + sel->label + "'s voice — press SCAN VOICE!");
-            }
+            g_speak.active = true;
+            SL::crumb("speak.queued", sel->uid, g_speak.bankIdx);
             return true;
         }
 
@@ -3914,8 +5367,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
                 applyEntityTransform(*it, true, true);
-                if (it->kind != 4 && !it->fragBroken && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
-                    E::rage::setEntityScaleNative(it->ent, it->scaleXY, it->scaleZ, (it->kind == 1 || it->kind == 2));
+                if (it->kind != 4 && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
+                    applyItemScale(*it);
                 }
                 g_lastSelectedUid = -1; // Force UI slider resync
                 pushToast("Undo: " + it->label);
@@ -3936,8 +5389,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
                 applyEntityTransform(*it, true, true);
-                if (it->kind != 4 && !it->fragBroken && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
-                    E::rage::setEntityScaleNative(it->ent, it->scaleXY, it->scaleZ, (it->kind == 1 || it->kind == 2));
+                if (it->kind != 4 && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
+                    applyItemScale(*it);
                 }
                 g_lastSelectedUid = -1;
                 pushToast("Redo: " + it->label);
@@ -3954,7 +5407,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             s.sceneEditScale = s.sceneEditScaleXY = s.sceneEditScaleZ = 1.0f;
             g_lastEditScale  = g_lastEditScaleXY  = g_lastEditScaleZ  = 1.0f;
             if (sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
-                E::rage::setEntityScaleNative(sel->ent, 1.0f, 1.0f, (sel->kind == 1 || sel->kind == 2));
+                SR::setEntityScaleNative(sel->ent, 1.0f, 1.0f, (sel->kind == 1 || sel->kind == 2));
             }
             pushToast("Reset scale to 1.0x for " + sel->label);
             return true;
@@ -4178,11 +5631,20 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             s.sceneEditFrozen = false;
             g_lastEditFrozen = false;
             N::ENTITY::FREEZE_ENTITY_POSITION(sel->ent, false);
-            {
-                E::ScriptCtxGuard ctx;
-                N::PED::CLEAR_PED_TASKS_IMMEDIATELY(Ped(sel->ent));
-                if (ctx.active()) N::PED::TASK_START_SCENARIO_IN_PLACE(Ped(sel->ent), scHash, -1, true);
+            if (SL::isBlacklisted("scenario", scHash)) {
+                pushToast("'" + scName + "' froze/crashed the game before - skipped for safety (see ShadesFreezeBlacklist.txt)");
+                return true;
             }
+            if (!(g_pendingScen.active && g_pendingScen.uid == sel->uid)) {
+                // Only clear once per pending request; spamming the button just retargets the scenario.
+                E::ScriptCtxGuard ctx;
+                FW::CLEAR_PED_TASKS_IMMEDIATELY(Ped(sel->ent));
+                g_pendingScen.gapTicks  = kTaskGapTicks;
+                g_pendingScen.notBefore = GetTickCount64() + kTaskGapMs;
+            }
+            g_pendingScen.uid    = sel->uid;
+            g_pendingScen.scHash = scHash;
+            g_pendingScen.active = true;
             pushToast(sel->label + " -> Scenario: " + scName);
             return true;
         }
@@ -4196,33 +5658,25 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast("1,536 Scenarios pack still loading...");
                 return true;
             }
-            if (g_scenScan.active) {
-                pushToast("Scenario scan already running (" + std::to_string(g_scenScan.curPos) + "/" +
-                          std::to_string(g_scenScan.candidates.size()) + ")");
+            if (g_scenScan.active || g_voiceScan.active || g_speak.active) {
+                // One scan at a time (each one force-starts scenarios on a ped); further requests wait in a queue.
+                if (g_scenScan.active && g_scenScan.uid == sel->uid) {
+                    pushToast("Scenario scan already running (" + std::to_string(g_scenScan.curPos) + "/" +
+                              std::to_string(g_scenScan.candidates.size()) + ")");
+                } else if (std::find(g_scenScanQueue.begin(), g_scenScanQueue.end(), sel->uid) == g_scenScanQueue.end()) {
+                    g_scenScanQueue.push_back(sel->uid);
+                    pushToast("Queued scenario scan for " + sel->label + " (#" + std::to_string(g_scenScanQueue.size()) +
+                              ", starts when the current job finishes)");
+                }
                 return true;
             }
-            g_scenScan.candidates.clear();
-            buildScenarioCandidatesForActor(*sel, s.sceneScenSearch, g_scenScan.candidates);
-            if (g_scenScan.candidates.empty()) {
-                pushToast("No scenarios match current search filter");
-                return true;
-            }
-            g_scenScan.active        = true;
-            g_scenScan.uid           = sel->uid;
-            g_scenScan.hash32        = sel->hash32;
-            g_scenScan.kind          = sel->kind;
-            g_scenScan.label         = sel->label;
-            g_scenScan.wasFrozen     = sel->frozen;
-            g_scenScan.curPos        = 0;
-            g_scenScan.waitTicks     = 0;
-            g_scenScan.activeScHash  = 0u;
-            g_scenScan.activeRealIdx = -1;
-            g_scenScan.found.clear();
-            pushToast("Scanning " + std::to_string(g_scenScan.candidates.size()) + " scenarios on " + sel->label + "...");
+            startScenarioScan(*sel, s);
             return true;
         }
         case ActionId::SceneActorStopScanScenarios: {
+            g_scenScanQueue.clear();          // Stop = stop everything, including queued scans
             if (!g_scenScan.active) return true;
+            SL::clearRiskNote();
             auto& cached = g_actorScenCache[g_scenScan.hash32];
             for (int ri : g_scenScan.found) {
                 if (std::find(cached.begin(), cached.end(), ri) == cached.end()) cached.push_back(ri);
@@ -4230,7 +5684,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (SceneItem* target = findItemByUid(g_scenScan.uid)) {
                 if (target->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(target->ent)) {
                     E::ScriptCtxGuard ctx;
-                    N::PED::CLEAR_PED_TASKS_IMMEDIATELY(Ped(target->ent));
+                    FW::CLEAR_PED_TASKS_IMMEDIATELY(Ped(target->ent));
                     if (g_scenScan.wasFrozen) {
                         target->frozen = true;
                         N::ENTITY::FREEZE_ENTITY_POSITION(target->ent, true);
@@ -4333,8 +5787,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             if (isPri) sel->vehPaintIdx = idx; else sel->vehSecIdx = idx;
             const auto& sw = kSceneVehPaints[idx];
             if (void* vPtr = E::rage::resolveEntityPtr(sel->ent)) {
-                if (isPri) E::rage::vehSetPrimaryRgb(vPtr, sw.r, sw.g, sw.b);
-                else       E::rage::vehSetSecondaryRgb(vPtr, sw.r, sw.g, sw.b);
+                if (isPri) SR::vehSetPrimaryRgb(vPtr, sw.r, sw.g, sw.b);
+                else       SR::vehSetSecondaryRgb(vPtr, sw.r, sw.g, sw.b);
             }
             pushToast(sel->label + (isPri ? " Primary -> " : " Secondary -> ") + sw.name);
             return true;
@@ -4346,10 +5800,10 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             s.sceneEditVehNeonOn = sel->vehNeonOn;
             sel->vehNeonIdx = std::clamp(s.sceneEditVehNeonIdx, 0, 15);
             const auto& sw = kSceneVehPaints[sel->vehNeonIdx];
-            E::rage::vehSetNeonChannels(ShviGuid{ sel->ent.lo, sel->ent.hi }, sel->vehNeonOn, sel->vehNeonOn, sel->vehNeonOn, sel->vehNeonOn);
+            SR::vehSetNeonChannels(ShviGuid{ sel->ent.lo, sel->ent.hi }, sel->vehNeonOn, sel->vehNeonOn, sel->vehNeonOn, sel->vehNeonOn);
             if (sel->vehNeonOn) {
                 if (void* vPtr = E::rage::resolveEntityPtr(sel->ent)) {
-                    E::rage::vehSetNeonRgb(vPtr, sw.r, sw.g, sw.b);
+                    SR::vehSetNeonRgb(vPtr, sw.r, sw.g, sw.b);
                 }
             }
             pushToast(sel->label + (sel->vehNeonOn ? (std::string(" Neon ON (") + sw.name + ")") : " Neon OFF"));
@@ -4437,16 +5891,16 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
             if (!pedPtr) return true;
             if (act == ActionId::SceneNpcStripOutfit) {
-                E::rage::streamAndApplyMetapedItem(pedPtr, E::rage::hashes::kOutfitStripBase, 0u, false);
+                SR::streamAndApplyMetapedItem(pedPtr, E::rage::hashes::kOutfitStripBase, 0u, false);
                 pushToast("Stripped base clothing on " + sel->label);
             } else if (act == ActionId::SceneNpcRestoreOutfit) {
-                E::rage::streamAndApplyMetapedItem(pedPtr, E::rage::hashes::kOutfitDefault, 0u, false);
+                SR::streamAndApplyMetapedItem(pedPtr, E::rage::hashes::kOutfitDefault, 0u, false);
                 pushToast("Restored default outfit on " + sel->label);
             } else {
                 const auto& outfits = catalog::outfits();
                 if (outfits.empty()) { pushToast("Outfits catalog still loading..."); return true; }
                 int oi = std::clamp(s.sceneNpcOutfitIdx, 0, static_cast<int>(outfits.size()) - 1);
-                E::rage::streamAndApplyMetapedItem(pedPtr, outfits[oi].hash, 0u, false);
+                SR::streamAndApplyMetapedItem(pedPtr, outfits[oi].hash, 0u, false);
                 pushToast(sel->label + " Outfit -> " + outfits[oi].name);
             }
             return true;
@@ -4462,7 +5916,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 E::rage::hashes::kBagCooler, E::rage::hashes::kBagCrate, E::rage::hashes::kBagWallet
             };
             int bi = std::clamp(s.sceneNpcBagIdx, 0, 8);
-            E::rage::invEquipCarryBag(pedPtr, kBags[bi]);
+            SR::invEquipCarryBag(pedPtr, kBags[bi]);
             pushToast(sel->label + " equipped " + wardrobe_morphs::carryBagLabels()[bi]);
             return true;
         }
@@ -4491,9 +5945,9 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                         m.name.find("Breast") != std::string::npos) val = 1.0f;
                     else if (m.name.find("Waist") != std::string::npos) val = -0.55f;
                 }
-                E::rage::setPedBodyMorph(pedPtr, m.exprHash, val);
+                SR::setPedBodyMorph(pedPtr, m.exprHash, val);
             }
-            E::rage::applyPedBodyMorphs(pedPtr);
+            SR::applyPedBodyMorphs(pedPtr);
             pushToast(sel->label + " Morph -> " +
                 (act == ActionId::SceneNpcMorphHulk ? "Hulk" :
                  act == ActionId::SceneNpcMorphCurvy ? "Curvy" :
@@ -4510,8 +5964,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 E::rage::hashes::kLocoStyleB, E::rage::hashes::kLocoStyleC, E::rage::hashes::kLocoStyleD
             };
             int mi = std::clamp(s.sceneNpcMoveIdx, 0, 5);
-            if (mi == 0) E::rage::resetPedMovementStyle(pedPtr);
-            else         E::rage::setPedMovementStyle(pedPtr, kStyles[mi]);
+            if (mi == 0) SR::resetPedMovementStyle(pedPtr);
+            else         SR::setPedMovementStyle(pedPtr, kStyles[mi]);
             pushToast(sel->label + " Walk Style -> " + wardrobe_morphs::moveStyleLabels()[mi]);
             return true;
         }
@@ -4519,8 +5973,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             SceneItem* sel = getSelectedItem(s);
             if (!sel || (sel->kind != 1 && sel->kind != 2) || !sel->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) return true;
             if (void* pedPtr = E::rage::resolveEntityPtr(sel->ent)) {
-                E::rage::pedCleanDamage(pedPtr);
-                E::rage::pedReplenishSilent(pedPtr);
+                SR::pedCleanDamage(pedPtr);
+                SR::pedReplenishSilent(pedPtr);
             }
             pushToast("Cleaned blood/damage & healed " + sel->label);
             return true;
@@ -4545,6 +5999,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             const int oldIdx  = std::clamp(s.sceneSelectedIdx, 0, static_cast<int>(g_items.size()) - 1);
             const int oldUid  = g_items[oldIdx].uid;
             if (g_scenScan.active && g_scenScan.uid == oldUid) g_scenScan.active = false;
+            if (sel->adopted) { pushToast("Adopted world animals can't be breed-swapped (they belong to the game)"); return true; }
             if (sel->ent.valid()) deleteEntitySafe(sel->ent);
             g_items.erase(g_items.begin() + oldIdx);
             int uid = queueSceneItem(2, newH32, newLbl, pos, rot, frz, inv, -1, -1, fac, rol, 0);
@@ -4573,8 +6028,41 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             };
             int vi = std::clamp(s.sceneAnimalVocalIdx, 0, 12);
             void* pedPtr = E::rage::resolveEntityPtr(sel->ent);
-            bool okV = pedPtr && E::rage::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
+            bool okV = pedPtr && SR::playAnimalVocalization(pedPtr, kAniVocHashes[vi]);
             pushToast(sel->label + (okV ? " vocal: " : " vocalized: ") + wardrobe_morphs::animalVocalLabels()[vi]);
+            return true;
+        }
+        case ActionId::SceneApplyEnvPreset: {
+            constexpr int kN = (int)(sizeof(kEnvPresets) / sizeof(kEnvPresets[0]));
+            const int idx = std::clamp(s.sceneEnvPresetIdx, 0, kN - 1);
+            const EnvPreset& ep = kEnvPresets[idx];
+            if (!ep.weather) { pushToast("Pick a Scene Look first"); return true; }
+            uint32_t wh = E::joaat(ep.weather);
+            if (shades::sdata::isWorldReady()) {
+                for (const auto& w : shades::sdata::weathers()) {
+                    if (_stricmp(w.name.c_str(), ep.weather) == 0) { wh = w.hash; break; }
+                }
+            }
+            meta_tuning::applyAtmosphereHashes(wh, 0u, 1.0f);
+            meta_tuning::clearAtmosphereTimecycle();
+            setSceneClock(s, ep.hour, ep.minute, true);
+            SL::event("ENV", "look '%s' weather=%s %02d:%02d", ep.label, ep.weather, ep.hour, ep.minute);
+            char tb[8]; std::snprintf(tb, sizeof(tb), "%02d:%02d", ep.hour, ep.minute);
+            pushToast(std::string("Scene Look: ") + ep.label + " (" + tb + ", clock frozen). Saved with the project");
+            return true;
+        }
+        case ActionId::SceneGoToSuggestedInterior: {
+            if (!g_interiorHint.valid) { pushToast("No suggestion yet: place a prop that isn't loaded here first"); return true; }
+            const Vec3 p = g_interiorHint.pos;
+            N::WORLD::REQUEST_COLLISION_AT_COORD(p);
+            const Vec3 dest{ p.x, p.y, p.z + 1.2f };
+            if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
+                g_studioCamPos = dest;
+                N::STREAMING::SET_FOCUS_POS_AND_VEL(dest, Vec3{ 0, 0, 0 });
+            } else {
+                N::ENTITY::SET_ENTITY_COORDS(playerPed, dest, false, false, false, false);
+            }
+            pushToast("Went to " + g_interiorHint.interior + ". Wait a moment, then place " + g_interiorHint.prop + " again");
             return true;
         }
         case ActionId::SceneJumpInteriorMlo: {
@@ -4585,7 +6073,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             }
             N::WORLD::REQUEST_COLLISION_AT_COORD(mloPos);
             Vec3 dest{ mloPos.x, mloPos.y, mloPos.z + 1.2f };
-            if (s.sceneStudioCam) {
+            if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
                 g_studioCamPos = dest;
                 N::STREAMING::SET_FOCUS_POS_AND_VEL(dest, Vec3{ 0, 0, 0 });
             } else {
@@ -4603,14 +6091,14 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             Vec3 pos = (s.sceneStudioCam && g_reticleValid) ? g_reticleWorldPos
                      : vAdd(s.sceneStudioCam ? g_studioCamPos : pPos, vMul(camForwardRad(), 6.0f));
             float gz = pos.z;
-            if (s.sceneBBoxSnapOnPlace && N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 6.0f }, 0, &gz) != 0) {
+            if (FG_SCOPE(s.sceneBBoxSnapOnPlace); s.sceneBBoxSnapOnPlace && N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 6.0f }, 0, &gz) != 0) {
                 float zOff = 0.0f;
                 if (const auto* info = shades::sdata::findObjectByHash(objHash)) zOff = -info->minZ;
                 pos.z = gz + zOff;
             }
             int uid = queueSceneItem(3, objHash, objName, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, s.scenePlaceFrozen, false);
             if (uid > 0) {
-                if (s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
+                if (FG_SCOPE(s.sceneBlueprintMode); s.sceneBlueprintMode && s.sceneBpAutoAttachPlace && g_activeBpRootUid > 0) {
                     if (SceneItem* par = findItemByUid(g_activeBpRootUid)) {
                         if (par->kind != 4 && par->uid != uid) {
                             if (SceneItem* ch = findItemByUid(uid)) {
@@ -4630,12 +6118,21 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 rebuildOutlinerLocked();
                 pushToast("Placed 26k Prop: " + objName);
             } else {
-                pushToast("'" + objName + "' not streamed in this area's .ytyp — use Props (Pool) or warp to its MLO");
+                InteriorSuggestion hint;
+                if (suggestInteriorForProp(objName, objHash, pPos, hint)) {
+                    const float km = std::sqrt((hint.pos.x - pPos.x) * (hint.pos.x - pPos.x) + (hint.pos.y - pPos.y) * (hint.pos.y - pPos.y)) / 1000.0f;
+                    g_interiorHint = hint;
+                    char kmBuf[24]; std::snprintf(kmBuf, sizeof(kmBuf), "%.1f km", km);
+                    SL::event("PROPHINT", "%s not loaded here -> %s (%s)", objName.c_str(), hint.interior.c_str(), kmBuf);
+                    pushToast("'" + objName + "' isn't loaded here. Likely from " + hint.interior + " (" + kmBuf + "): File > Go to Suggested Interior");
+                } else {
+                    pushToast("'" + objName + "' isn't loaded in this area. Try Props (Pool) or warp to the interior it belongs to");
+                }
             }
             return true;
         }
         case ActionId::SceneSaveJsonProject: {
-            if (g_items.empty() && g_seqKeyframes.empty()) { pushToast("Place entities or keyframes first"); return true; }
+            if (g_items.empty() && g_seqKeyframes.empty() && !seqHasContent()) { pushToast("Place entities or keyframes first"); return true; }
             char path[MAX_PATH];
             int slot = std::clamp(s.sceneJsonSlotIdx, 0, 19) + 1;
             std::snprintf(path, sizeof(path), "%s\\project_%d.shades.json", getScenesDir().c_str(), slot);
@@ -4652,12 +6149,243 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             return true;
         }
 
+        case ActionId::SceneLoadLastAutosave: {
+            const std::string path = autosave::newestPath();
+            if (path.empty()) { pushToast("No autosave yet (ShadesScenes/_autosave is empty)"); return true; }
+            if (g_voiceScan.active || g_scenScan.active) { pushToast("Stop the running scan first"); return true; }
+            g_scenScanQueue.clear();
+            const bool ok = loadJsonProject(path, s, playerPed);
+            const size_t cut = path.find_last_of("\\/");
+            const std::string fn = (cut == std::string::npos) ? path : path.substr(cut + 1);
+            SL::event("AUTOSAVE", "load %s -> %s", path.c_str(), ok ? "ok" : "FAILED");
+            pushToast(ok ? ("Restored " + fn + " (" + std::to_string(g_items.size()) + " ents)") : ("Failed to load " + fn));
+            return true;
+        }
+        case ActionId::SceneAnimLibPlay: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel || (sel->kind != 1 && sel->kind != 2) || !sel->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
+                pushToast("Select a live NPC or animal first");
+                return true;
+            }
+            animlib::Pick pick;
+            if (!animlib::getResult(s.sceneAnimLibIdx, pick)) {
+                pushToast(animlib::state() == animlib::State::Missing ? "anims.spack missing from scripts/ShadesData" : "Search the Animation Library and pick a clip first");
+                return true;
+            }
+            const uint32_t dh = E::joaat(pick.dict.c_str());
+            if (!N::STREAMING::DOES_ANIM_DICT_EXIST(dh)) {
+                pushToast("Not in this game build: " + pick.clip);
+                SL::event("ANIMLIB", "dict missing %s / %s", pick.dict.c_str(), pick.clip.c_str());
+                return true;
+            }
+            sel->libDict = pick.dict;
+            sel->libClip = pick.clip;
+            sel->libLoop = s.sceneAnimLibLoop;
+            sel->roleIdx = 7;   // Perform animation (re-applied on load / Apply AI)
+            s.sceneActorRoleIdx = 7;
+            s.sceneEditFrozen = false;
+            g_lastEditFrozen = false;
+            SL::event("ANIMLIB", "play uid=%d %s / %s loop=%d", sel->uid, pick.dict.c_str(), pick.clip.c_str(), sel->libLoop ? 1 : 0);
+            if (startActorEmote(*sel)) {
+                pushToast(sel->label + (sel->animPending ? " loading: " : " playing: ") + pick.clip + (pick.kind == 'C' ? " (cutscene clip)" : ""));
+            } else {
+                pushToast("Could not start " + pick.clip + " on " + sel->label);
+            }
+            rebuildOutlinerLocked();
+            return true;
+        }
+        case ActionId::SceneAnimLibStop: {
+            SceneItem* sel = getSelectedItem(s);
+            if (!sel || (sel->kind != 1 && sel->kind != 2) || !sel->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
+                pushToast("Select a live NPC or animal first");
+                return true;
+            }
+            sel->libDict.clear();
+            sel->libClip.clear();
+            sel->animPending = false;
+            if (sel->roleIdx == 7) { sel->roleIdx = 0; s.sceneActorRoleIdx = 0; }
+            FW::CLEAR_PED_TASKS(Ped(sel->ent), false);
+            pushToast("Stopped animation on " + sel->label);
+            return true;
+        }
+        case ActionId::SceneAutosaveNow: {
+            const int r = autosave::saveNow(s, "manual");
+            pushToast(r > 0 ? "Backup saved to ShadesScenes/_autosave" : r == 0 ? "No changes since the last backup" : "Nothing to back up (or save failed)");
+            return true;
+        }
+
         default:
             return false;
     }
 }
 
+// ============================================================================
+// Sequencer bridge (script thread) — see features/sequencer_bridge.h
+// ============================================================================
+namespace seqbridge {
+
+static void fillItemInfo(const SceneItem* it, ItemInfo& out) {
+    const int uid = it->uid;
+    out = ItemInfo{};
+    out.uid = uid;
+    out.kind = it->kind;
+    out.live = (it->kind != 4 && !it->spawnPending && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent));
+    out.attached = (it->parentUid > 0);
+    out.pending = it->spawnPending;
+    out.visible = it->visible;
+    out.pos[0] = it->stagedPos.x; out.pos[1] = it->stagedPos.y; out.pos[2] = it->stagedPos.z;
+    out.rot[0] = it->stagedRot.x; out.rot[1] = it->stagedRot.y; out.rot[2] = it->stagedRot.z;
+    out.scale[0] = it->scaleXY; out.scale[1] = it->scaleZ;
+    std::snprintf(out.label, sizeof(out.label), "%s", it->label.c_str());
+}
+
+bool getItem(int uid, ItemInfo& out) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it) return false;
+    fillItemInfo(it, out);
+    return true;
+}
+
+int listItems(ItemInfo* out, int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    for (const auto& it : g_items) {
+        if (n >= max) break;
+        if (it.uid <= 0) continue;
+        fillItemInfo(&it, out[n++]);
+    }
+    return n;
+}
+
+bool setItemScale(int uid, float scaleXY, float scaleZ) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it || it->kind == 4 || it->spawnPending || it->fragBroken) return false;
+    if (!std::isfinite(scaleXY) || !std::isfinite(scaleZ)) return false;
+    if (!it->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it->ent)) return false;
+    const float xy = std::clamp(scaleXY, 0.20f, 5.00f);
+    const float z  = std::clamp(scaleZ,  0.20f, 5.00f);
+    if (std::fabs(it->scaleXY - xy) <= 0.0005f && std::fabs(it->scaleZ - z) <= 0.0005f) return true;
+    const bool toUnit = std::fabs(xy - 1.0f) <= 0.005f && std::fabs(z - 1.0f) <= 0.005f;
+    // A resized vehicle with someone inside crashes the game: never resize an occupied vehicle (back to 1.0x is fine).
+    if (it->kind == 0 && !toUnit && (it->scaleHeld || vehicleHasOccupant(it->ent))) return false;
+    it->scaleXY = xy;
+    it->scaleZ  = z;
+    applyItemScale(*it);
+    if (uid == g_lastSelectedUid) g_seqResyncSel = true;
+    return true;
+}
+
+bool setItemVisible(int uid, bool visible) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it || it->kind == 4 || it->spawnPending) return false;
+    if (!it->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it->ent)) return false;
+    if (it->visible == visible) return true;
+    it->visible = visible;
+    N::ENTITY::SET_ENTITY_VISIBLE(it->ent, visible);
+    if (uid == g_lastSelectedUid) g_seqResyncSel = true;
+    return true;
+}
+
+bool setItemTransform(int uid, const float pos[3], const float rotDeg[3]) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it || it->parentUid > 0 || it->spawnPending) return false;
+    const Vec3 p{ pos[0], pos[1], pos[2] };
+    const Vec3 r{ rotDeg[0], rotDeg[1], rotDeg[2] };
+    if (!isFiniteVec3(p) || !isFiniteVec3(r)) return false;
+    it->stagedPos = p;
+    it->stagedRot = r;
+    if (vLen(vSub(p, it->anchorPos)) > 19.0f) it->anchorPos = p;   // keep the Details offset sliders in range
+    if (it->kind != 4) applyEntityTransform(*it, true, true);
+    if (uid == g_lastSelectedUid) g_seqResyncSel = true;
+    return true;
+}
+
+int selectedUid() { return g_lastSelectedUid; }
+
+bool getView(float pos[3], float rotDeg[3], float& fovDeg) {
+    const Vec3 cp = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
+    const Vec3 cr = N::CAMERA::GET_GAMEPLAY_CAM_ROT(2);   // radians in GTA VI
+    if (!isFiniteVec3(cp) || !isFiniteVec3(cr) || vLenSq(cp) < 0.01f) return false;
+    pos[0] = cp.x; pos[1] = cp.y; pos[2] = cp.z;
+    rotDeg[0] = cr.x * kRad2Deg; rotDeg[1] = cr.y * kRad2Deg; rotDeg[2] = cr.z * kRad2Deg;
+    float f = N::CAMERA::GET_GAMEPLAY_CAM_FOV();
+    if (std::isfinite(f) && f > 0.05f && f < 3.2f) f *= kRad2Deg;
+    fovDeg = (std::isfinite(f) && f > 1.0f && f < 170.0f) ? f : 50.0f;
+    return true;
+}
+
+void followCamera(const float pos[3]) {
+    const Vec3 p{ pos[0], pos[1], pos[2] };
+    if (!isFiniteVec3(p)) return;
+    g_studioCamPos = p;
+    g_camGliding = false;
+}
+
+void setFreeCam(const float pos[3], float pitchDeg, float yawDeg, bool instant) {
+    followCamera(pos);
+    if (!std::isfinite(pitchDeg) || !std::isfinite(yawDeg)) return;
+    N::CAMERA::REQUEST_CAM_AIM(yawDeg * kDeg2Rad, std::clamp(pitchDeg, -89.0f, 89.0f) * kDeg2Rad, instant ? 1.0f : 0.35f, false);
+}
+
+void fireEvent(int type) {
+    switch (type) {
+        case 0: triggerAllPyroCues(); break;
+        case 1: pushAction(ActionId::SceneActionTrigger); break;
+        case 2: {
+            bool frozen = true;
+            { std::lock_guard<std::mutex> lk(g_mutex); frozen = g_state.sceneFrozen; }
+            if (!frozen) pushAction(ActionId::SceneToggleFreeze);
+            break;
+        }
+        default: break;
+    }
+}
+
+void setClock(int hour, int minute) {
+    N::CLOCK::SET_CLOCK_TIME(std::clamp(hour, 0, 23), std::clamp(minute, 0, 59), 0);
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_state.freezeClock || g_envRefreezeTicks > 0) {
+        g_state.freezeClock = false;   // re-frozen at the new time once the sequencer stops changing it
+        g_envRefreezeTicks = 4;
+    }
+}
+
+int playActorClip(int uid, const char* dict, const char* clip, bool loop, float startPhase) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it || (it->kind != 1 && it->kind != 2) || !dict || !clip || !*dict || !*clip) return -1;
+    if (it->spawnPending) return 0;
+    if (!it->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it->ent)) return -1;
+    const uint32_t dh = E::joaat(dict), ch = E::joaat(clip);
+    E::ScriptCtxGuard ctx;
+    if (!ctx.active()) return 0;
+    if (!N::STREAMING::DOES_ANIM_DICT_EXIST(dh)) return -1;
+    if (!N::STREAMING::HAS_ANIM_DICT_LOADED(dh)) { N::STREAMING::REQUEST_ANIM_DICT(dh); return 0; }
+    Ped ped(it->ent);
+    it->frozen = false;
+    N::ENTITY::FREEZE_ENTITY_POSITION(ped, false);
+    FW::CLEAR_PED_TASKS(ped, false);
+    const float ph = std::isfinite(startPhase) ? std::clamp(startPhase, 0.0f, 0.99f) : 0.0f;
+    FW::TASK_PLAY_ANIM(ped, dh, ch, 0.2f, 0.2f, -1, loop ? 1ull : 2ull, ph, 1.0f);
+    it->animPending = false;
+    return 1;
+}
+
+void restoreActorAnim(int uid) {
+    SceneItem* it = findItemByUid(uid);
+    if (!it || (it->kind != 1 && it->kind != 2) || !it->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(it->ent)) return;
+    if (!it->libDict.empty() || it->animIdx >= 0) {
+        startActorEmote(*it);
+    } else {
+        FW::CLEAR_PED_TASKS(Ped(it->ent), false);
+    }
+}
+
+} // namespace seqbridge
+
 void shutdown() {
+    SL::event("SHUTDOWN", "scene editor shutting down (%zu items)", g_items.size());
+    fxvol::stopAll();
+    waterfx::restoreTo(0.0f, -1);   // unload: game defaults (no-op unless the scene water override is applied)
     spawner::clearSceneSpawnQueue();
     if (g_prevStudioCam) {
         N::STREAMING::CLEAR_FOCUS();
@@ -4677,9 +6405,7 @@ void shutdown() {
         N::WORLD::SET_TIME_SCALE(1.0f);
         g_prevSlowMo = 1.0f;
     }
-    for (auto& it : g_items) {
-        if (it.kind != 4 && it.ent.valid()) deleteEntitySafe(it.ent);
-    }
+    for (auto& it : g_items) removeItemEntity(it);
     g_items.clear();
     g_undoStack.clear();
     g_redoStack.clear();

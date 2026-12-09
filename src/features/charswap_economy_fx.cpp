@@ -1,4 +1,5 @@
 #include "features/charswap_economy_fx.h"
+#include "engine/feature_guard.h"
 #include "features/ptfx_spooner_fx.h"
 #include "features/spawner_fx.h"
 #include "engine/rage_engine.h"
@@ -7,6 +8,7 @@
 #include "engine/script_ctx.h"
 #include "engine/world_pools.h"
 #include "natives.h"
+#include "engine/native_firewall.h"
 #include "data/extra_natives.h"
 #include "data/gta6_tables.h"
 #include "data/nod_presets_extra.h"
@@ -136,7 +138,16 @@ struct PlayerVoiceScanJob {
 static PlayerVoiceScanJob g_pVoiceScan;
 static std::vector<int>   g_pVoiceValidIdx;
 static char               g_pVoiceStatus[64] = "Not scanned (Click Scan Voicelines)";
-static int                g_pVoiceSpeakCooldown = 0;
+// Paced player "Speak" request: STOP now, PLAY a few ticks later (never both in one frame — the same
+// pattern froze the Scene Editor's Speak Now on 2026-12-08).
+struct PlayerSpeakReq {
+    bool      active     = false;
+    int       bankIdx    = 0;
+    int       drainTicks = 0;
+    ULONGLONG notBefore  = 0;
+};
+static PlayerSpeakReq      g_pSpeak;
+static ULONGLONG           g_pSpeakDoneMs = 0;
 
 static void startPlayerVoiceScan(Ped playerPed) {
     if (!playerPed.valid() || !N::ENTITY::DOES_ENTITY_EXIST(playerPed)) return;
@@ -146,14 +157,15 @@ static void startPlayerVoiceScan(Ped playerPed) {
     }
     g_pVoiceScan.active = true;
     g_pVoiceScan.curIdx = 0;
-    g_pVoiceScan.drainTicks = 2;
+    g_pVoiceScan.drainTicks = 6;   // let the audio thread release the slot freed by STOP below
+    g_pSpeak.active = false;
     g_pVoiceScan.found.clear();
     g_pVoiceScan.found.reserve(32);
     {
         E::ScriptCtxGuard ctx;
         if (ctx.active()) {
-            N::AUDIO::STOP_CURRENT_PLAYING_SPEECH(playerPed, 0);
-            N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
+            FW::STOP_CURRENT_PLAYING_SPEECH(playerPed, 0);
+            FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
             N::AUDIO::STOP_PED_SPEAKING(playerPed, false);
         }
     }
@@ -548,7 +560,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     : (g_swap.presetIdx >= 0 ? data::kCharSwapPresets[g_swap.presetIdx].label : "Custom Ped");
                 std::snprintf(g_curCharLabel, sizeof(g_curCharLabel), "%s", lbl);
                 pushToast(std::string("Morphed into ") + lbl);
-                if (s.charSwapAutoScanVoices) {
+                if (FG_SCOPE(s.charSwapAutoScanVoices); s.charSwapAutoScanVoices) {
                     startPlayerVoiceScan(created);
                 }
             } else if (g_swap.ticks >= 30) {
@@ -565,7 +577,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     // 3. Rich NPC Loot Drops
     if (++g_moneyTick >= 25) {
         g_moneyTick = 0;
-        if (s.richNpcDrops) {
+        if (FG_SCOPE(s.richNpcDrops); s.richNpcDrops) {
             static ShviGuid s_pbuf[128];
             int pn = E::pools::getAllPeds(s_pbuf, 128);
             for (int i = 0; i < pn; ++i) {
@@ -581,7 +593,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     }
 
     // 5. Instant Hold Prompts & Auto-QTE Assist
-    if (s.instantHoldPrompts) {
+    if (FG_SCOPE(s.instantHoldPrompts); s.instantHoldPrompts) {
         ++g_qtePulseTick;
         if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState('F') & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000)) {
             // Pulse common interact / mash action hashes
@@ -592,7 +604,34 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     }
 
     // 6. Paced Async Player Voice Scanner (exact same safe audio-slot pacing as Scene Creator)
-    if (g_pVoiceSpeakCooldown > 0) --g_pVoiceSpeakCooldown;
+    if (g_pSpeak.active) {
+        if (g_pSpeak.drainTicks > 0) {
+            --g_pSpeak.drainTicks;
+        } else if (GetTickCount64() >= g_pSpeak.notBefore) {
+            g_pSpeak.active = false;
+            g_pSpeakDoneMs = GetTickCount64();
+            const auto& sp = data::kAmbientSpeechLines[g_pSpeak.bankIdx];
+            bool ok = false;
+            {
+                E::ScriptCtxGuard ctx;
+                if (ctx.active()) {
+                    N::AUDIO::AmbientSpeechParams prm{};
+                    prm.speechNameHash   = joaat(sp.value);
+                    prm.variation        = 0;
+                    prm.speechParamsHash = joaat("SPEECH_PARAMS_FORCE");
+                    prm.priority         = 1;
+                    prm.flags[4]         = 2;
+                    prm.field40          = 0x102;
+                    ok = FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm);
+                    if (!ok) {
+                        prm.speechParamsHash = 0u;
+                        ok = FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm);
+                    }
+                }
+            }
+            pushToast(ok ? (std::string("Spoke: ") + sp.label) : (std::string("Speech busy for: ") + sp.label));
+        }
+    }
     if (g_pVoiceScan.active) {
         if (g_pVoiceScan.drainTicks > 0) {
             --g_pVoiceScan.drainTicks;
@@ -613,9 +652,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                         prm.priority         = 1;
                         prm.flags[4]         = 2;
                         prm.field40          = 0x102;
-                        if (N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm)) {
+                        if (FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm)) {
                             g_pVoiceScan.found.push_back(i);
-                            N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
+                            FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
                             g_pVoiceScan.drainTicks = 4; // let audio thread drain speech slot safely
                             hit = true;
                         }
@@ -681,7 +720,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
             return true;
         case ActionId::CharSwapRestoreOriginal:
             restoreOriginalCharacter();
-            if (s.charSwapAutoScanVoices && g_origPlayerPed.valid()) {
+            if (FG_SCOPE(s.charSwapAutoScanVoices); s.charSwapAutoScanVoices && g_origPlayerPed.valid()) {
                 startPlayerVoiceScan(g_origPlayerPed);
             }
             return true;
@@ -753,36 +792,21 @@ bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3
                 pushToast("Voice scan is still running (~1s)...");
                 return true;
             }
-            if (g_pVoiceSpeakCooldown > 0) return true;
+            if (g_pSpeak.active || GetTickCount64() - g_pSpeakDoneMs < 350) return true;
             if (g_pVoiceValidIdx.empty()) {
                 startPlayerVoiceScan(playerPed);
                 return true;
             }
-            g_pVoiceSpeakCooldown = 8;
             constexpr int kSpCnt = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
             int sel = std::clamp(s.charSwapVoiceIdx, 0, (int)g_pVoiceValidIdx.size() - 1);
-            int bankIdx = std::clamp(g_pVoiceValidIdx[sel], 0, kSpCnt - 1);
-            const auto& sp = data::kAmbientSpeechLines[bankIdx];
-            bool ok = false;
+            g_pSpeak.bankIdx    = std::clamp(g_pVoiceValidIdx[sel], 0, kSpCnt - 1);
+            g_pSpeak.drainTicks = 6;
+            g_pSpeak.notBefore  = GetTickCount64() + 150;
             {
                 E::ScriptCtxGuard ctx;
-                if (ctx.active()) {
-                    N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
-                    N::AUDIO::AmbientSpeechParams prm{};
-                    prm.speechNameHash   = joaat(sp.value);
-                    prm.variation        = 0;
-                    prm.speechParamsHash = joaat("SPEECH_PARAMS_FORCE");
-                    prm.priority         = 1;
-                    prm.flags[4]         = 2;
-                    prm.field40          = 0x102;
-                    ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm);
-                    if (!ok) {
-                        prm.speechParamsHash = 0u;
-                        ok = N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(playerPed, &prm);
-                    }
-                }
+                if (ctx.active()) FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(playerPed, 0);
             }
-            pushToast(ok ? (std::string("Spoke: ") + sp.label) : (std::string("Speech busy for: ") + sp.label));
+            g_pSpeak.active = true;
             return true;
         }
 

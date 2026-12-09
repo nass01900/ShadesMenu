@@ -1,10 +1,12 @@
 #include "features/zombie_chaos_fx.h"
+#include "engine/feature_guard.h"
 #include "features/spawner_fx.h"
 #include "data/extra_natives.h"
 #include "data/nod_presets_extra.h"
 #include "engine/math_utils.h"
 #include "engine/rage_engine.h"
 #include "engine/script_ctx.h"
+#include "engine/native_firewall.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,7 +80,7 @@ static void applyZombieBehavior(Ped p, Ped player, const ShadesState& s, bool is
         }
     }
     if (initialSetup || !N::PED::IS_PED_IN_COMBAT(p, player)) {
-        N::PED::CLEAR_PED_TASKS(p, false);
+        FW::CLEAR_PED_TASKS(p, false);
         N::PED::TASK_COMBAT_PED(p, player);
     }
 }
@@ -203,7 +205,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
     }
 
     // Real GTA VI Zombie Horde Manager
-    if (s.zombieHordeAuto && !g_prevZombieHordeAuto) {
+    if (FG_SCOPE(s.zombieHordeAuto); s.zombieHordeAuto && !g_prevZombieHordeAuto) {
         g_zombieHordeTimer = 1.05f;
     } else if (!s.zombieHordeAuto && g_prevZombieHordeAuto) {
         spawner::cancelQueuedByCallback(&onRealZombieSpawned);
@@ -253,7 +255,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
             }
         }
 
-        if (s.zombieHordeAuto) {
+        if (FG_SCOPE(s.zombieHordeAuto); s.zombieHordeAuto) {
             g_zombieHordeTimer += ft;
             int cap = std::clamp(s.zombieWaveSize, 2, 16);
             if (g_zombieHordeTimer >= 1.15f && g_zombiePending < 2 && (aliveCount + g_zombiePending) < cap) {
@@ -273,7 +275,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
     }
 
     // Apocalypse Fog & Blackout Atmosphere
-    if (s.zombieAtmosphere) {
+    if (FG_SCOPE(s.zombieAtmosphere); s.zombieAtmosphere) {
         if (!g_prevZombieAtmo) {
             N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(true);
             N::GRAPHICS::SET_TIMECYCLE_MODIFIER(joaat("NG_filmic04"));
@@ -287,7 +289,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
     }
 
     // Zombie Apocalypse Mode (converts nearby ambient NPCs into unarmed shambling swarm)
-    if (s.zombieApocalypse) {
+    if (FG_SCOPE(s.zombieApocalypse); s.zombieApocalypse) {
         if (++g_zombieTick >= 20) {
             g_zombieTick = 0;
             int converted = 0;
@@ -305,7 +307,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
     }
 
     // Chaos Mode — Random Timed Events
-    if (s.chaosModeEnabled) {
+    if (FG_SCOPE(s.chaosModeEnabled); s.chaosModeEnabled) {
         g_chaosPrevActive = true;
         g_chaosTimer += ft;
         if (g_chaosTimer >= std::max(4.0f, s.chaosIntervalSec)) {

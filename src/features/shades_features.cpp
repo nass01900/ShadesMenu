@@ -1,4 +1,5 @@
 #include "features/shades_features.h"
+#include "engine/feature_guard.h"
 #include "features/config_ini.h"
 #include "features/chopshop_fx.h"
 #include "features/zombie_chaos_fx.h"
@@ -8,15 +9,22 @@
 #include "features/charswap_economy_fx.h"
 #include "features/combat_veh_tweaks_fx.h"
 #include "features/scene_creator_fx.h"
+#include "features/sequencer_fx.h"
 #include "features/session_telemetry.h"
 #include "features/inventory_armory_fx.h"
 #include "features/wardrobe_morphs_fx.h"
 #include "features/world_missions_fx.h"
 #include "features/vehicle_customs_v2_fx.h"
 #include "features/meta_tuning_fx.h"
+#include "features/rage_extras_fx.h"
 #include "state.h"
 #include "natives.h"
+#include "engine/native_firewall.h"
 #include "data/catalog_loader.h"
+#include "data/anim_library.h"
+#include "ui/asset_preview.h"
+#include "ui/shades_ui.h"
+#include "data/action_names.h"
 #include "data/shades_data.h"
 #include "data/entity_tables.h"
 #include "data/world_presets.h"
@@ -25,6 +33,7 @@
 #include "data/leonida_extracted.h"
 #include "data/leonida_places.h"
 #include "engine/crash_shield.h"
+#include "engine/scene_log.h"
 #include "engine/math_utils.h"
 #include "engine/rage_engine.h"
 #include "engine/script_ctx.h"
@@ -235,7 +244,7 @@ bool giveIndividualWeaponToPed(Ped ped, int weaponIdx, bool isPlayer) {
     if (pedPtr) {
         if (!isPlayer) {
             // Interrupt active emote/scenario so the NPC's hands are free to draw & switch weapons cleanly!
-            N::PED::CLEAR_PED_TASKS(ped, false);
+            FW::CLEAR_PED_TASKS(ped, false);
         }
         bool addedDirect = shades::engine::rage::invGiveWeapon(pedPtr, w.weaponHash, 500, true);
         // Also force-equip via direct equip_ped_weapon (0x04AA2E50) so switching between already-owned weapons always works!
@@ -451,6 +460,14 @@ static inline Hash resolveActiveStationHash(const ShadesState& s) {
     return st;
 }
 
+// A ped getting into (or changing seats in) a vehicle whose matrix carries a non-unit scale crashes
+// the game. Seat warps check this first.
+static bool vehicleIsResized(Vehicle v) {
+    float xy = 1.0f, z = 1.0f;
+    if (!v.valid() || !shades::engine::rage::getEntityScaleNative(v, xy, z)) return false;
+    return std::fabs(xy - 1.0f) > 0.02f || std::fabs(z - 1.0f) > 0.02f;
+}
+
 static void tuneRadioFully(ShadesState& s, Ped player, Vehicle veh, bool inVeh, Hash stationHash) {
     if (stationHash == 0u || stationHash == 0x077E9145u || stationHash == 0x2BA428DEu) {
         stationHash = selectedRadioHash(s);
@@ -527,6 +544,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::CleanPlayer:
             N::PED::CLEAR_PED_BLOOD_DAMAGE(player); N::PED::CLEAR_PED_ENV_DIRT(player);
             N::PED::CLEAR_PED_WETNESS(player); N::PED::CLEAR_PED_SWEAT(player);
+            rage_extras::cleanOutfitNow(player);   // outfit dirt + outfit/hair wetness (rage.tools)
             pushToast("Player cleaned");
             break;
         case ActionId::DropHeadgear: N::PED::KNOCK_OFF_PED_PROP(player, true, true, true, true); pushToast("Hat, glasses & helmet removed"); break;
@@ -572,7 +590,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                     N::PED::REVIVE_INJURED_PED(p);
                     N::ENTITY::SET_ENTITY_HEALTH(p, maxHp);
                     N::PED::CLEAR_PED_BLOOD_DAMAGE(p);
-                    N::PED::CLEAR_PED_TASKS_IMMEDIATELY(p);
+                    FW::CLEAR_PED_TASKS_IMMEDIATELY(p);
                     N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(p, { ep.x, ep.y, ep.z + 0.15f, 0.0f }, false, false, false, 0);
                     ++cnt;
                 }
@@ -598,13 +616,13 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::ClearHeat: N::PLAYER::CLEAR_APPEARANCE_AND_WEAPON_HEAT(player, 0); pushToast("Face, outfit & weapon heat cleared"); break;
         case ActionId::CancelPoliceScanner: N::AUDIO::CANCEL_ALL_POLICE_REPORTS(); pushToast("Police scanner reports cancelled"); break;
         case ActionId::RagdollFlop: N::PED::SET_PED_TO_RAGDOLL(player, 2500, 3500); pushToast("Ragdoll flop"); break;
-        case ActionId::ClearTasks: N::PED::CLEAR_PED_TASKS_IMMEDIATELY(player); pushToast("Tasks cleared"); break;
+        case ActionId::ClearTasks: FW::CLEAR_PED_TASKS_IMMEDIATELY(player); pushToast("Tasks cleared"); break;
         case ActionId::PlayPainVoice: {
             constexpr int n = (int)(sizeof(data::kPainVoices) / sizeof(data::kPainVoices[0]));
             int idx = std::clamp(s.painVoiceIdx, 0, n - 1);
             // Stop immediately on tick 0, play on tick 2 so spam-clicking always cuts & restarts audio cleanly!
-            N::AUDIO::STOP_CURRENT_PLAYING_SPEECH(player, 1);
-            N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
             g_pendingPainIdx = idx;
             g_pendingPainTicks = 2;
             pushToast(std::string("Pain voice: ") + data::kPainVoices[idx].label);
@@ -688,9 +706,9 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             if (!N::STREAMING::DOES_ANIM_DICT_EXIST(em.dictHash)) { pushToast("Emote anim dict unavailable"); break; }
             if (g_activeEmoteDict && g_activeEmoteDict != em.dictHash) N::STREAMING::REMOVE_ANIM_DICT(g_activeEmoteDict);
             if (N::STREAMING::HAS_ANIM_DICT_LOADED(em.dictHash)) {
-                N::PED::CLEAR_PED_TASKS(player, false);
+                FW::CLEAR_PED_TASKS(player, false);
                 uint64_t aFlags = s.loopEmote ? 1ull : 0ull;
-                N::PED::TASK_PLAY_ANIM(player, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, aFlags, 0.0f, 1.0f);
+                FW::TASK_PLAY_ANIM(player, em.dictHash, em.clipHash, 0.25f, 0.25f, -1, aFlags, 0.0f, 1.0f);
                 g_activeEmoteDict = em.dictHash;
                 g_activeEmoteClip = em.clipHash;
                 g_pendingEmoteDict = 0;
@@ -741,7 +759,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::StartSelectedScenario: {
             constexpr int n = (int)(sizeof(data::kAmbientScenarios) / sizeof(data::kAmbientScenarios[0]));
             const auto& sc = data::kAmbientScenarios[std::clamp(s.scenarioIdx, 0, n - 1)];
-            N::PED::TASK_START_SCENARIO_IN_PLACE(player, sc.hash, -1, true);
+            FW::TASK_START_SCENARIO_IN_PLACE(player, sc.hash, -1, true);
             pushToast(std::string("Scenario: ") + sc.label);
         } break;
 
@@ -787,7 +805,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 if (s.partnerOrderIdx == 0) N::PED::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(part, player, { 0, -2.5f, 0, 0 }, 2.5f, -1, 1.5f, true, 0);
                 else if (s.partnerOrderIdx == 1) N::PED::TASK_COMBAT_HATED_TARGETS(part, pPos, 60.0f);
                 else if (s.partnerOrderIdx == 2) N::PED::TASK_GUARD_CURRENT_POSITION(part, 15.0f, 15.0f, true);
-                else if (s.partnerOrderIdx == 3) N::PED::CLEAR_PED_TASKS(part, false);
+                else if (s.partnerOrderIdx == 3) FW::CLEAR_PED_TASKS(part, false);
                 else if (s.partnerOrderIdx == 4 && inVeh) N::PED::TASK_ENTER_VEHICLE(part, veh, -1, -2, 2.5f, 1);
                 else if (s.partnerOrderIdx == 5) N::PED::TASK_LEAVE_ANY_VEHICLE(part, 0, 0);
                 pushToast("Partner tactical order issued");
@@ -802,6 +820,15 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 pushToast("Teleported to waypoint");
             } else pushToast("No map waypoint set");
             break;
+        case ActionId::RxPinTeleport: {
+            Vec3 pin{}; bool probe = false;
+            if (rage_extras::selectedPinTarget(s, pin, probe)) {
+                shades::engine::scene_log::crumb("rx_pin_tp", std::clamp(s.rxPinIdx, 0, 7));
+                safeTeleportEntity(moveEnt, pin, probe);
+                char m[64]; std::snprintf(m, sizeof(m), "Teleported to Pin %d", std::clamp(s.rxPinIdx, 0, 7) + 1);
+                pushToast(m);
+            } else pushToast("That pin slot is empty - drop a pin first");
+        } break;
         case ActionId::TpForward:
             safeTeleportEntity(moveEnt, vAdd(pPos, vScale(fwd, s.tpForwardDist)), false);
             pushToast("Teleported forward");
@@ -817,6 +844,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             for (int i = 0; i < vehN; ++i) {
                 Vehicle v(g_vehBuf[i]); if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
                 float d = vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(v, true), pPos));
+                if (d < bestD && vehicleIsResized(v)) continue; // resized cars crash on entry
                 if (d < bestD) { bestD = d; best = v; }
             }
             if (best.valid()) { N::PED::SET_PED_INTO_VEHICLE(player, best, -1); pushToast("Warped into nearest vehicle"); }
@@ -1062,7 +1090,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             else pushToast("Not in a vehicle");
             break;
         case ActionId::StealthVehicle:
-            if (inVeh) { N::VEHICLE::SET_VEHICLE_IS_STOLEN(veh, false); N::VEHICLE::SET_VEHICLE_INFLUENCES_WANTED_LEVEL(veh, false); pushToast("Stolen flag & law record cleared"); }
+            if (inVeh) { N::VEHICLE::SET_VEHICLE_IS_STOLEN(veh, false); N::VEHICLE::SET_VEHICLE_INFLUENCES_WANTED_LEVEL(veh, false); rage_extras::markVehicleLegit(veh); pushToast("Vehicle is now registered to you - stolen flag & law record cleared"); }
             else pushToast("Not in a vehicle");
             break;
         case ActionId::BoostForwardNow:
@@ -1120,12 +1148,14 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::StartVehEngine: if (inVeh) { N::VEHICLE::SET_VEHICLE_ENGINE_ON(veh, true, true, false); pushToast("Engine started"); } break;
         case ActionId::StopVehEngine:  if (inVeh) { N::VEHICLE::SET_VEHICLE_ENGINE_ON(veh, false, true, true); pushToast("Engine stopped"); } break;
         case ActionId::CycleVehSeat:
+            if (inVeh && vehicleIsResized(veh)) { pushToast("Set Vehicle Scale back to 1.0x before changing seats"); break; }
             if (inVeh) {
                 for (int st = -1; st <= 4; ++st) {
                     if (N::VEHICLE::IS_VEHICLE_SEAT_FREE(veh, st)) { N::PED::SET_PED_INTO_VEHICLE(player, veh, st); pushToast("Swapped seat"); break; }
                 }
             } break;
         case ActionId::MoveIntoSelectedSeat:
+            if (inVeh && vehicleIsResized(veh)) { pushToast("Set Vehicle Scale back to 1.0x before changing seats"); break; }
             if (inVeh) { N::PED::SET_PED_INTO_VEHICLE(player, veh, s.targetSeatIdx - 1); pushToast("Moved to selected seat"); }
             break;
         case ActionId::OpenAllDoors: if (inVeh) { for (int i = 0; i < 8; ++i) N::VEHICLE::SET_VEHICLE_DOOR_OPEN(veh, i, false, false); pushToast("Opened all doors"); } break;
@@ -1142,7 +1172,8 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::StripAllGlass: if (inVeh) { for (int w = 0; w < 8; ++w) N::VEHICLE::REMOVE_VEHICLE_WINDOW(veh, w); pushToast("Stripped all glass panels"); } break;
         case ActionId::WarpIntoLastVeh: {
             Vehicle lv = N::VEHICLE::GET_LAST_DRIVEN_VEHICLE();
-            if (lv.valid() && N::ENTITY::DOES_ENTITY_EXIST(lv)) { N::PED::SET_PED_INTO_VEHICLE(player, lv, -1); pushToast("Warped into last vehicle"); }
+            if (lv.valid() && N::ENTITY::DOES_ENTITY_EXIST(lv) && vehicleIsResized(lv)) pushToast("Your last vehicle is resized: set it back to 1.0x first (entering it crashes the game)");
+            else if (lv.valid() && N::ENTITY::DOES_ENTITY_EXIST(lv)) { N::PED::SET_PED_INTO_VEHICLE(player, lv, -1); pushToast("Warped into last vehicle"); }
             else pushToast("No last driven vehicle");
         } break;
         case ActionId::SpinUpHeliBlades: if (inVeh) { N::VEHICLE::SET_HELI_BLADES_FULL_SPEED(veh); pushToast("Blades at full RPM"); } break;
@@ -1580,7 +1611,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             int cnt = 0;
             for (int i = 0; i < pedN; ++i) {
                 Ped p(g_pedBuf[i]); if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p)) continue;
-                if (vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(p, true), pPos)) < 50.0f) { N::AUDIO::STOP_CURRENT_PLAYING_SPEECH(p, 0); ++cnt; }
+                if (vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(p, true), pPos)) < 50.0f) { FW::STOP_CURRENT_PLAYING_SPEECH(p, 0); ++cnt; }
             }
             pushToast("Silenced " + std::to_string(cnt) + " NPCs");
         } break;
@@ -1665,8 +1696,8 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             constexpr int n = (int)(sizeof(data::kAmbientSpeechLines) / sizeof(data::kAmbientSpeechLines[0]));
             int idx = std::clamp(s.ambientSpeechIdx, 0, n - 1);
             // 2-tick stop -> re-enable -> speak sequence so RAGE audio flushes cleanly on every spam-click!
-            N::AUDIO::STOP_CURRENT_PLAYING_SPEECH(player, 1);
-            N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
             N::AUDIO::STOP_PED_SPEAKING(player, true);
             g_pendingSpeechIdx = idx;
             g_pendingSpeechTicks = 2;
@@ -1675,8 +1706,8 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::StopActiveSpeech:
             g_pendingSpeechTicks = -1;
             g_pendingPainTicks = -1;
-            N::AUDIO::STOP_CURRENT_PLAYING_SPEECH(player, 1);
-            N::AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_SPEECH(player, 1);
+            FW::STOP_CURRENT_PLAYING_AMBIENT_SPEECH(player, 1);
             N::AUDIO::STOP_PED_SPEAKING(player, false);
             pushToast("Stopped active speech");
             break;
@@ -1804,10 +1835,53 @@ void tickFeatures() {
 
     static ShadesState s;
     std::vector<ActionId> actions;
+
+    // Feature Guard: an option that crashed last tick is switched off here, before this tick reads
+    // the state, so only that option stops and the rest of the menu keeps running.
+    {
+        namespace FG = shades::engine::feature_guard;
+        namespace CSg = shades::engine::crash_shield;
+        long off = -1;
+        int slot = -1;
+        if (FG::takeCulprit(off, slot)) {
+            std::string label;
+            bool turnedOff = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mutex);
+                bool* f = reinterpret_cast<bool*>(reinterpret_cast<char*>(&g_state) + off);
+                if (*f) { *f = false; turnedOff = true; }
+                label = shades::ui::labelForStateFlag(f);
+            }
+            if (turnedOff) {
+                FG::recordDisabled(off);
+                CSg::forgiveSlot(static_cast<CSg::Slot>(slot));
+                shades::engine::scene_log::event("FGUARD", "turned off '%s' (state+%ld) after a fault in %s",
+                                                 label.c_str(), off, CSg::slotName(slot));
+                pushToast("Turned off \"" + label + "\" because it crashed. Everything else keeps working.");
+                requestConfigSave();   // keep it off after a restart too
+            }
+        }
+        FG::setLocalState(&s);
+    }
+
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         s = g_state;
         actions.swap(g_pendingActions);
+    }
+
+    // Anti-crash bookkeeping (cheap): sync the toggle, keep our crash filter on top, announce blocked crashes.
+    {
+        namespace SLg = shades::engine::scene_log;
+        SLg::setCrashRecovery(s.crashRecovery);
+        FW::setEnabled(s.nativeFirewall);
+        FW::tick();   // frame counter + run deferred task starts whose safety gap has passed
+        static int s_filterTick = 0;
+        if (++s_filterTick >= 600) { s_filterTick = 0; SLg::keepFilterOnTop(); }
+        if (uint32_t blocked = SLg::takeRecoveredCount()) {
+            pushToast("Crash blocked x" + std::to_string(blocked) +
+                      " (game kept running) - save your scene; details in ShadesScene.log");
+        }
     }
 
     Ped player = N::PLAYER::PLAYER_PED_ID();
@@ -1896,10 +1970,18 @@ void tickFeatures() {
     float pHeadDeg = pHeadNow * (180.0f / kPi);
     if (hasActions) {
         Hash curWepForLog = 0;
-        if (s.sessionTelemetryLog) N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWepForLog);
+        if (FG_SCOPE(s.sessionTelemetryLog); s.sessionTelemetryLog) N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWepForLog);
         for (ActionId a : actions) {
             if (a == ActionId::ResetCrashShield) {
                 shades::engine::crash_shield::resetQuarantine();
+                shades::engine::feature_guard::resetAll();
+                pushToast("All paused modules and crashed options are allowed again");
+                continue;
+            }
+            if (shades::engine::feature_guard::actionBlocked(static_cast<uint32_t>(a))) {
+                std::string lbl;
+                { std::lock_guard<std::mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
+                pushToast("\"" + lbl + "\" is off because it crashed twice. Settings > Safety turns it back on.");
                 continue;
             }
             if (a == ActionId::ClearBookmarks) {
@@ -1916,13 +1998,13 @@ void tickFeatures() {
             }
             if (a == ActionId::ResolveConflictsNow) {
                 int fixed = 0;
-                if (s.noclip && (s.freeCamEnabled || s.sceneStudioCam)) { s.noclip = false; ++fixed; }
-                if (s.freeCamEnabled && s.sceneStudioCam) { s.freeCamEnabled = false; ++fixed; }
-                if (s.ghostThroughTraffic && s.trafficPlowAura) { s.ghostThroughTraffic = false; ++fixed; }
-                if (s.freezeNearbyWorld && (s.worldZeroGFloat || s.tornadoVortex || s.repelForceField)) { s.freezeNearbyWorld = false; ++fixed; }
-                if (s.freezeClock && s.syncSystemClock) { s.syncSystemClock = false; ++fixed; }
-                if (s.calmCity && (s.npcRiotMode || s.allPedsFlee)) { s.npcRiotMode = false; s.allPedsFlee = false; ++fixed; }
-                if (s.invisiblePlayer && s.playerOutlineGlow) { s.playerOutlineGlow = false; ++fixed; }
+                if (FG_SCOPE(s.noclip); s.noclip && (s.freeCamEnabled || s.sceneStudioCam)) { s.noclip = false; ++fixed; }
+                if (FG_SCOPE(s.freeCamEnabled); s.freeCamEnabled && s.sceneStudioCam) { s.freeCamEnabled = false; ++fixed; }
+                if (FG_SCOPE(s.ghostThroughTraffic); s.ghostThroughTraffic && s.trafficPlowAura) { s.ghostThroughTraffic = false; ++fixed; }
+                if (FG_SCOPE(s.freezeNearbyWorld); s.freezeNearbyWorld && (s.worldZeroGFloat || s.tornadoVortex || s.repelForceField)) { s.freezeNearbyWorld = false; ++fixed; }
+                if (FG_SCOPE(s.freezeClock); s.freezeClock && s.syncSystemClock) { s.syncSystemClock = false; ++fixed; }
+                if (FG_SCOPE(s.calmCity); s.calmCity && (s.npcRiotMode || s.allPedsFlee)) { s.npcRiotMode = false; s.allPedsFlee = false; ++fixed; }
+                if (FG_SCOPE(s.invisiblePlayer); s.invisiblePlayer && s.playerOutlineGlow) { s.playerOutlineGlow = false; ++fixed; }
                 g_syncConflictResolve = true;
                 pushToast(fixed > 0 ? ("Auto-resolved " + std::to_string(fixed) + " conflicting mod(s)!") : "No active mod conflicts detected");
                 continue;
@@ -1957,7 +2039,7 @@ void tickFeatures() {
                     s.themeIdx = keep.themeIdx; s.layoutIdx = keep.layoutIdx; s.bannerStyleIdx = keep.bannerStyleIdx;
                     s.cornerRadius = keep.cornerRadius; s.panelAlpha = keep.panelAlpha; s.uiScale = keep.uiScale;
                     s.menuPosX = keep.menuPosX; s.menuPosY = keep.menuPosY;
-                    s.expShimmer = keep.expShimmer; s.expActiveHud = keep.expActiveHud; s.expSpring = keep.expSpring; s.expCompact = keep.expCompact;
+                    s.expShimmer = keep.expShimmer; s.expActiveHud = keep.expActiveHud; s.expSpring = keep.expSpring; s.expCompact = keep.expCompact; s.menuAdvancedMode = keep.menuAdvancedMode;
                     s.lockControlsOpen = keep.lockControlsOpen; s.controllerOpenCombo = keep.controllerOpenCombo; s.controllerMenuNav = keep.controllerMenuNav;
                     s.showMiniHud = keep.showMiniHud; s.showTacticalRadar = keep.showTacticalRadar; s.showTopCompass = keep.showTopCompass;
                     s.showAimInspector = keep.showAimInspector; s.sessionTelemetryLog = keep.sessionTelemetryLog;
@@ -1972,7 +2054,7 @@ void tickFeatures() {
                 continue;
             }
             telemetry::logAction(a, inVeh, pPos, curWepForLog);
-            shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::Actions, [&]() {
+            const bool actionOk = shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::Actions, [&]() {
                 if (!telemetry::handleAction(a, s, player, veh, inVeh, pPos, pHeadDeg, g_hud.scriptTickMs) &&
                     !meta_tuning::handleAction(a, s, player, veh, inVeh, pPos) &&
                     !inventory_armory::handleAction(a, s, player) &&
@@ -1984,7 +2066,8 @@ void tickFeatures() {
                     !charswap_econ::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !combat_veh_tweaks::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !scene_creator::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
-                    !chopshop::handleAction(a, s, veh, inVeh))
+                    !chopshop::handleAction(a, s, veh, inVeh) &&
+                    !rage_extras::handleAction(a, s, player, veh, inVeh, pPos))
                 {
                     // Lazily populate ped/veh/obj pools ONLY when a legacy action actually runs!
                     if (poolsReady && !legacyPoolsLoaded) {
@@ -2003,6 +2086,16 @@ void tickFeatures() {
                     }
                 }
             });
+            if (!actionOk) {
+                // Per-action isolation: the first crash is just stopped, a second one blocks that action.
+                const int faults = shades::engine::feature_guard::noteActionFault(static_cast<uint32_t>(a));
+                std::string lbl;
+                { std::lock_guard<std::mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
+                shades::engine::scene_log::event("FGUARD", "action '%s' (%s) faulted x%d%s", lbl.c_str(),
+                                                 actionName(a), faults, faults >= 2 ? " -> blocked" : "");
+                pushToast(faults >= 2 ? ("Turned off \"" + lbl + "\" because it crashed twice.")
+                                      : ("\"" + lbl + "\" hit an error and was stopped safely."));
+            }
         }
         pPos = N::ENTITY::GET_ENTITY_COORDS(player, true);
         pHeadNow = N::ENTITY::GET_ENTITY_HEADING(player);
@@ -2038,7 +2131,7 @@ void tickFeatures() {
                     params.field1C = 0;
                     params.flags[4] = 2;
                     params.field40 = 0x102;
-                    if (N::AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE(player, &params)) return true;
+                    if (FW::PLAY_PED_AMBIENT_SPEECH_NATIVE(player, &params)) return true;
                 }
                 (void)kParamHashes;
                 return false;
@@ -2154,73 +2247,73 @@ void tickFeatures() {
 
     // ---- 1. PLAYER CONTINUOUS FEATURES (Upgraded with Direct RAGE Calls!) ----
     void* localPedPtr = shades::engine::rage::getLocalPlayerPed();
-    if (s.godMode || g_prevGodMode) {
+    if (FG_SCOPE(s.godMode); s.godMode || g_prevGodMode) {
         if (localPedPtr) shades::engine::rage::setEntityAllProofs(localPedPtr, s.godMode);
         N::PLAYER::SET_PLAYER_INVINCIBLE(player, s.godMode);
         N::ENTITY::SET_ENTITY_INVINCIBLE(player, s.godMode);
         g_prevGodMode = s.godMode;
     }
-    if (s.autoHeal) {
+    if (FG_SCOPE(s.autoHeal); s.autoHeal) {
         if (localPedPtr) shades::engine::rage::pedReplenishSilent(localPedPtr);
         int cur = N::ENTITY::GET_ENTITY_HEALTH(player), mx = N::ENTITY::GET_ENTITY_MAX_HEALTH(player);
         if (mx > 0 && cur > 0 && cur < mx) N::ENTITY::SET_ENTITY_HEALTH(player, mx);
     }
-    if (s.allDamageProofs) {
+    if (FG_SCOPE(s.allDamageProofs); s.allDamageProofs) {
         if (localPedPtr) shades::engine::rage::setEntityAllProofs(localPedPtr, true);
         N::ENTITY::SET_ENTITY_PROOFS(player, 0xFF, true);
     }
-    if (s.infStamina) {
+    if (FG_SCOPE(s.infStamina); s.infStamina) {
         if (localPedPtr) shades::engine::rage::pedReplenishStamina(localPedPtr);
         N::PED::SET_PED_STAMINA_FULL_FRACTION(player, 1.0f);
         N::PED::RESET_PED_STAMINA(player);
     }
     if (std::fabs(s.staminaRechargeMult - 1.0f) > 0.01f) N::PED::SET_STAMINA_RECHARGE_MULTIPLIER(player, s.staminaRechargeMult);
-    if (s.infSpecialMeter) {
+    if (FG_SCOPE(s.infSpecialMeter); s.infSpecialMeter) {
         shades::engine::rage::pedRefillSpecialBar(0);
         shades::engine::rage::pedRefillSpecialBar(1);
         N::PLAYER::VI_CHARGE_SPECIAL_ABILITY(player, 0, 1.0f);
     }
-    if (s.infBreath) N::PLAYER::SET_PLAYER_UNDERWATER_BREATH_PERCENT(0, 100.0f);
-    if (s.noRagdoll || g_prevNoRagdoll) { N::PED::SET_PED_CAN_RAGDOLL(player, !s.noRagdoll); g_prevNoRagdoll = s.noRagdoll; }
-    if (s.bulletproofInVeh || g_prevBulletproofInVeh) { N::PED::SET_PED_CONFIG_FLAG(player, 0xD8, !s.bulletproofInVeh); g_prevBulletproofInVeh = s.bulletproofInVeh; }
-    if (s.ironJaw || g_prevIronJaw) { N::PED::SET_PED_CONFIG_FLAG(player, 0x1A, s.ironJaw); g_prevIronJaw = s.ironJaw; }
-    if (s.noHeadshotCrit || g_prevNoHeadshotCrit) {
+    if (FG_SCOPE(s.infBreath); s.infBreath) N::PLAYER::SET_PLAYER_UNDERWATER_BREATH_PERCENT(0, 100.0f);
+    if (FG_SCOPE(s.noRagdoll); s.noRagdoll || g_prevNoRagdoll) { N::PED::SET_PED_CAN_RAGDOLL(player, !s.noRagdoll); g_prevNoRagdoll = s.noRagdoll; }
+    if (FG_SCOPE(s.bulletproofInVeh); s.bulletproofInVeh || g_prevBulletproofInVeh) { N::PED::SET_PED_CONFIG_FLAG(player, 0xD8, !s.bulletproofInVeh); g_prevBulletproofInVeh = s.bulletproofInVeh; }
+    if (FG_SCOPE(s.ironJaw); s.ironJaw || g_prevIronJaw) { N::PED::SET_PED_CONFIG_FLAG(player, 0x1A, s.ironJaw); g_prevIronJaw = s.ironJaw; }
+    if (FG_SCOPE(s.noHeadshotCrit); s.noHeadshotCrit || g_prevNoHeadshotCrit) {
         N::PED::SET_PED_CONFIG_FLAG(player, 0xD1, s.noHeadshotCrit);
-        if (s.noHeadshotCrit) N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(player, 0.0f);
+        if (FG_SCOPE(s.noHeadshotCrit); s.noHeadshotCrit) N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(player, 0.0f);
         g_prevNoHeadshotCrit = s.noHeadshotCrit;
     }
-    if (s.fireFallDrownImmunity) {
+    if (FG_SCOPE(s.fireFallDrownImmunity); s.fireFallDrownImmunity) {
         N::PED::SET_PED_CONFIG_FLAG(player, 0xD3, false);
         N::PED::SET_PED_CONFIG_FLAG(player, 0xD5, false);
         N::PED::SET_PED_CONFIG_FLAG(player, 0xCE, true);
         if (N::ENTITY::IS_ENTITY_ON_FIRE(player)) N::ENTITY::STOP_ENTITY_FIRE(player, false, false);
     }
-    if (s.antiGrabNoKo) {
+    if (FG_SCOPE(s.antiGrabNoKo); s.antiGrabNoKo) {
         N::PED::SET_PED_CONFIG_FLAG(player, 0x69, true);
         N::PED::SET_PED_CONFIG_FLAG(player, 0x03, true);
         N::PED::SET_PED_CONFIG_FLAG(player, 0xF2, true);
     }
-    if (s.explosionStunImmunity) {
+    if (FG_SCOPE(s.explosionStunImmunity); s.explosionStunImmunity) {
         N::PED::SET_PED_CONFIG_FLAG(player, 0x3B, true);
         if (!s.allDamageProofs) N::ENTITY::SET_ENTITY_PROOFS(player, 0x04, false);
     }
-    if (s.preventSeatShuffle || g_prevPreventSeatShuffle) { N::PED::SET_PED_CONFIG_FLAG(player, 0x33, s.preventSeatShuffle); g_prevPreventSeatShuffle = s.preventSeatShuffle; }
-    if (s.blockPhoneInput) {
+    if (FG_SCOPE(s.preventSeatShuffle); s.preventSeatShuffle || g_prevPreventSeatShuffle) { N::PED::SET_PED_CONFIG_FLAG(player, 0x33, s.preventSeatShuffle); g_prevPreventSeatShuffle = s.preventSeatShuffle; }
+    if (FG_SCOPE(s.blockPhoneInput); s.blockPhoneInput) {
         N::PAD::DISABLE_CONTROL_ACTION(0, 0x4CF871D0u, true);
         N::PAD::DISABLE_CONTROL_ACTION(0, 0x59E9DC49u, true);
         N::PAD::DISABLE_CONTROL_ACTION(0, 0x360F061Bu, true);
     }
-    if (s.silentFootsteps || g_prevSilentFootsteps) { N::PED::SET_PED_CONFIG_FLAG(player, 0x3D, !s.silentFootsteps); g_prevSilentFootsteps = s.silentFootsteps; }
-    if (s.skydiveAutoBail || g_prevSkydiveAutoBail) { N::PED::SET_PED_CONFIG_FLAG(player, 0x41, s.skydiveAutoBail); g_prevSkydiveAutoBail = s.skydiveAutoBail; }
-    if (s.mutePainAudio || g_prevMutePainAudio) { N::PED::DISABLE_PED_PAIN_AUDIO(player, s.mutePainAudio); g_prevMutePainAudio = s.mutePainAudio; }
+    if (FG_SCOPE(s.silentFootsteps); s.silentFootsteps || g_prevSilentFootsteps) { N::PED::SET_PED_CONFIG_FLAG(player, 0x3D, !s.silentFootsteps); g_prevSilentFootsteps = s.silentFootsteps; }
+    if (FG_SCOPE(s.skydiveAutoBail); s.skydiveAutoBail || g_prevSkydiveAutoBail) { N::PED::SET_PED_CONFIG_FLAG(player, 0x41, s.skydiveAutoBail); g_prevSkydiveAutoBail = s.skydiveAutoBail; }
+    if (FG_SCOPE(s.mutePainAudio); s.mutePainAudio || g_prevMutePainAudio) { N::PED::DISABLE_PED_PAIN_AUDIO(player, s.mutePainAudio); g_prevMutePainAudio = s.mutePainAudio; }
 
     // Async Emote & Facial Anim Dict Streaming (runs inside ScriptCtxGuard & re-requests every 30 ticks!)
     if (g_pendingEmoteDict != 0) {
         shades::engine::ScriptCtxGuard ctx;
         if (N::STREAMING::HAS_ANIM_DICT_LOADED(g_pendingEmoteDict)) {
-            N::PED::CLEAR_PED_TASKS(player, false);
+            FW::CLEAR_PED_TASKS(player, false);
             uint64_t aFlags = g_pendingEmoteLoop ? 1ull : 0ull;
-            N::PED::TASK_PLAY_ANIM(player, g_pendingEmoteDict, g_pendingEmoteClip, 0.25f, 0.25f, -1, aFlags, 0.0f, 1.0f);
+            FW::TASK_PLAY_ANIM(player, g_pendingEmoteDict, g_pendingEmoteClip, 0.25f, 0.25f, -1, aFlags, 0.0f, 1.0f);
             g_activeEmoteDict = g_pendingEmoteDict;
             g_activeEmoteClip = g_pendingEmoteClip;
             g_pendingEmoteDict = 0;
@@ -2254,10 +2347,10 @@ void tickFeatures() {
     }
 
     // Unlock Interior Sprint & Auto-Sprint
-    if (s.unlockInteriorSprint) { N::PED::SET_PED_MAX_MOVE_BLEND_RATIO(player, 3.0f); g_prevUnlockIntSprint = true; }
+    if (FG_SCOPE(s.unlockInteriorSprint); s.unlockInteriorSprint) { N::PED::SET_PED_MAX_MOVE_BLEND_RATIO(player, 3.0f); g_prevUnlockIntSprint = true; }
     else if (g_prevUnlockIntSprint) { N::PED::RESET_PED_MAX_MOVE_BLEND_RATIO(player); g_prevUnlockIntSprint = false; }
 
-    if (s.autoSprintRun && !inVeh) {
+    if (FG_SCOPE(s.autoSprintRun); s.autoSprintRun && !inVeh) {
         float mvX = std::fabs(N::PAD::GET_CONTROL_NORMAL(0, 0x4D8FB4C1u));
         float mvY = std::fabs(N::PAD::GET_CONTROL_NORMAL(0, 0xFDA83190u));
         if (mvX > 0.15f || mvY > 0.15f) { N::PED::SET_PED_MIN_MOVE_BLEND_RATIO(player, 3.0f); g_prevAutoSprint = true; }
@@ -2267,7 +2360,7 @@ void tickFeatures() {
     }
 
     // Controllable Ragdoll
-    if (s.controllableRagdoll && N::PED::IS_PED_RAGDOLL(player)) {
+    if (FG_SCOPE(s.controllableRagdoll); s.controllableRagdoll && N::PED::IS_PED_RAGDOLL(player)) {
         Vec3 right = vNorm({ fwd.y, -fwd.x, 0.0f, 0.0f });
         Vec3 push{ 0, 0, 0, 0 };
         if (GetAsyncKeyState('W') & 0x8000) push = vAdd(push, fwd);
@@ -2280,19 +2373,19 @@ void tickFeatures() {
 
     // Keep Engine On Exit & Agile Vehicle Entry
     if (inVeh) g_lastDrivenKeepEngine = veh;
-    else if (s.keepEngineOnExit && g_lastDrivenKeepEngine.valid() && N::ENTITY::DOES_ENTITY_EXIST(g_lastDrivenKeepEngine)) {
+    else if (FG_SCOPE(s.keepEngineOnExit); s.keepEngineOnExit && g_lastDrivenKeepEngine.valid() && N::ENTITY::DOES_ENTITY_EXIST(g_lastDrivenKeepEngine)) {
         N::VEHICLE::SET_VEHICLE_ENGINE_ON(g_lastDrivenKeepEngine, true, true, false);
         N::VEHICLE::SET_VEHICLE_LIGHTS(g_lastDrivenKeepEngine, 2);
     }
-    if (s.agileVehEntry && !inVeh && N::PED::IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE(player)) {
+    if (FG_SCOPE(s.agileVehEntry); s.agileVehEntry && !inVeh && N::PED::IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE(player)) {
         N::PED::SET_PED_MOVE_RATE_OVERRIDE(player, 1.45f);
     }
-    if (s.autoUnlockLockedVeh && N::PED::IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE(player)) {
+    if (FG_SCOPE(s.autoUnlockLockedVeh); s.autoUnlockLockedVeh && N::PED::IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE(player)) {
         for (int i = 0; i < vehN; ++i) {
             Vehicle v(g_vehBuf[i]); if (!N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
             if (vLen(vSub(N::ENTITY::GET_ENTITY_COORDS(v, true), pPos)) < 5.0f) {
                 N::VEHICLE::SET_VEHICLE_DOORS_LOCKED(v, 1);
-                if (s.silentBreakIn) N::VEHICLE::SET_VEHICLE_ALARM(v, false);
+                if (FG_SCOPE(s.silentBreakIn); s.silentBreakIn) N::VEHICLE::SET_VEHICLE_ALARM(v, false);
             }
         }
     }
@@ -2300,29 +2393,29 @@ void tickFeatures() {
         N::ENTITY::SET_ENTITY_VISIBLE(player, !s.invisiblePlayer);
         g_prevInvisiblePlayer = s.invisiblePlayer;
     }
-    if (s.ghostPlayer) { N::ENTITY::SET_ENTITY_ALPHA(player, 102, false); g_prevGhostPlayer = true; }
+    if (FG_SCOPE(s.ghostPlayer); s.ghostPlayer) { N::ENTITY::SET_ENTITY_ALPHA(player, 102, false); g_prevGhostPlayer = true; }
     else if (g_prevGhostPlayer) { N::ENTITY::RESET_ENTITY_ALPHA(player); g_prevGhostPlayer = false; }
     if (!s.noclip && !s.freeCamEnabled && (s.noCollisionPlayer || g_prevNoCollisionPlayer)) {
         N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(player, !s.noCollisionPlayer, true);
         g_prevNoCollisionPlayer = s.noCollisionPlayer;
     }
-    if (s.everyoneIgnores || g_prevEveryoneIgnores) { N::PLAYER::SET_EVERYONE_IGNORE_PLAYER(player, s.everyoneIgnores); g_prevEveryoneIgnores = s.everyoneIgnores; }
+    if (FG_SCOPE(s.everyoneIgnores); s.everyoneIgnores || g_prevEveryoneIgnores) { N::PLAYER::SET_EVERYONE_IGNORE_PLAYER(player, s.everyoneIgnores); g_prevEveryoneIgnores = s.everyoneIgnores; }
     if (std::fabs(s.healthRegenMult - 1.0f) > 0.01f) N::PLAYER::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER(0, s.healthRegenMult);
     if (s.maxHealthBoost > 0) N::PED::SET_PED_MAX_HEALTH(player, s.maxHealthBoost);
     if (std::fabs(s.animMoveSpeed - 1.0f) > 0.01f) N::PED::SET_PED_MOVE_RATE_OVERRIDE(player, s.animMoveSpeed);
     if (std::fabs(s.aiDamageTakenMult - 1.0f) > 0.01f) N::PED::_SET_TOTAL_PED_DAMAGE_FROM_AI(player, s.aiDamageTakenMult);
     if (std::fabs(s.personalTimeScale - 1.0f) > 0.01f) N::PLAYER::SET_PLAYER_TIME_SCALE_OVERRIDE(0, s.personalTimeScale);
-    if (s.infFocusVision) N::PLAYER::_MODIFY_INFINITE_TRAIL_VISION(player, 0, true);
-    if (s.autoOpenParachute && N::PED::IS_PED_FALLING(player) && N::ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(player) < 60.0f) {
+    if (FG_SCOPE(s.infFocusVision); s.infFocusVision) N::PLAYER::_MODIFY_INFINITE_TRAIL_VISION(player, 0, true);
+    if (FG_SCOPE(s.autoOpenParachute); s.autoOpenParachute && N::PED::IS_PED_FALLING(player) && N::ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(player) < 60.0f) {
         N::PED::FORCE_PED_TO_OPEN_PARACHUTE(player);
     }
-    if (s.noDecalsPlayer) N::ENTITY::SET_ENTITY_NOWEAPONDECALS(player, true);
+    if (FG_SCOPE(s.noDecalsPlayer); s.noDecalsPlayer) N::ENTITY::SET_ENTITY_NOWEAPONDECALS(player, true);
     if (s.pedGlowEmissive >= 0.0f) N::PED::SET_PED_EMISSIVE_SCALE(player, s.pedGlowEmissive);
     if (s.wetnessHeight > 0.01f) N::PED::SET_PED_WETNESS_HEIGHT(player, s.wetnessHeight);
     if (s.sweatIntensity > 0.01f) N::PED::SET_PED_SWEAT(player, s.sweatIntensity);
 
     // Smooth Super Run (root-motion move-rate scaling + grounded adhesion — ZERO hopping!)
-    if (s.superRun && !inVeh && !s.noclip) {
+    if (FG_SCOPE(s.superRun); s.superRun && !inVeh && !s.noclip) {
         N::PED::SET_PED_STAMINA_FULL_FRACTION(player, 1.0f);
         Vec3 vel = N::ENTITY::GET_ENTITY_VELOCITY(player);
         bool inAir = N::ENTITY::IS_ENTITY_IN_AIR(player);
@@ -2453,10 +2546,10 @@ void tickFeatures() {
         g_prevPlayerVelZ = 0.0f;
         g_prevJumpKey = false;
     }
-    if (s.superSwim && N::PED::IS_PED_SWIMMING(player)) {
+    if (FG_SCOPE(s.superSwim); s.superSwim && N::PED::IS_PED_SWIMMING(player)) {
         N::ENTITY::SET_ENTITY_VELOCITY(player, vScale(fwd, 14.0f));
     }
-    if (s.walkOnWater && !inVeh) {
+    if (FG_SCOPE(s.walkOnWater); s.walkOnWater && !inVeh) {
         float wz = 0.0f;
         if (N::WEATHER::GET_WATER_HEIGHT(pPos, &wz) &&
             wz > -20.0f && wz < 45.0f &&
@@ -2478,8 +2571,8 @@ void tickFeatures() {
         if (inMelee || performingMelee) {
             Ped mt = N::PED::GET_MELEE_TARGET_FOR_PED(player);
             if (mt.valid() && N::ENTITY::DOES_ENTITY_EXIST(mt) && N::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(mt, player)) {
-                if (s.superPunch) { N::PED::SET_PED_TO_RAGDOLL(mt, 2000, 3500); N::ENTITY::SET_ENTITY_VELOCITY(mt, vAdd(vScale(launchDir, 34.f), { 0, 0, 13.f, 0 })); }
-                if (s.explosiveMelee) N::WORLD::ADD_OWNED_EXPLOSION(player, N::ENTITY::GET_ENTITY_COORDS(mt, true), 0, 0.8f, true, false, 0.3f);
+                if (FG_SCOPE(s.superPunch); s.superPunch) { N::PED::SET_PED_TO_RAGDOLL(mt, 2000, 3500); N::ENTITY::SET_ENTITY_VELOCITY(mt, vAdd(vScale(launchDir, 34.f), { 0, 0, 13.f, 0 })); }
+                if (FG_SCOPE(s.explosiveMelee); s.explosiveMelee) N::WORLD::ADD_OWNED_EXPLOSION(player, N::ENTITY::GET_ENTITY_COORDS(mt, true), 0, 0.8f, true, false, 0.3f);
                 N::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(mt);
             }
         }
@@ -2498,7 +2591,7 @@ void tickFeatures() {
                 Vec3 toEnt = vNorm({ diff.x, diff.y, 0.0f, 0.0f });
                 float dotFwd = toEnt.x * pf.x + toEnt.y * pf.y;
                 if (dmgByMe || (g_meleeBlastCooldown == 0 && ((dist < 5.0f && dotFwd > 0.15f) || dist < 3.1f))) {
-                    if (s.superPunch) {
+                    if (FG_SCOPE(s.superPunch); s.superPunch) {
                         N::WORLD::ACTIVATE_PHYSICS(v);
                         N::VEHICLE::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(v, true);
                         N::VEHICLE::SET_VEHICLE_CAN_BREAK(v, true);
@@ -2520,7 +2613,7 @@ void tickFeatures() {
                         N::ENTITY::SET_ENTITY_ANGULAR_VELOCITY(v, { 4.2f, 5.4f, 6.2f, 0.0f });
                         N::CAMERA::SHAKE_GAMEPLAY_CAM(joaat("SMALL_EXPLOSION_SHAKE"), 0.55f);
                     }
-                    if (s.explosiveMelee) {
+                    if (FG_SCOPE(s.explosiveMelee); s.explosiveMelee) {
                         N::WORLD::ADD_OWNED_EXPLOSION(player, vp, 0, 1.0f, true, false, 0.45f);
                     }
                     N::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(v);
@@ -2538,14 +2631,14 @@ void tickFeatures() {
                 Vec3 toEnt = vNorm({ diff.x, diff.y, 0.0f, 0.0f });
                 float dotFwd = toEnt.x * pf.x + toEnt.y * pf.y;
                 if (dmgByMe || (g_meleeBlastCooldown == 0 && ((dist < 3.6f && dotFwd > 0.25f) || dist < 2.2f))) {
-                    if (s.superPunch) {
+                    if (FG_SCOPE(s.superPunch); s.superPunch) {
                         N::ENTITY::SET_ENTITY_DYNAMIC(o, true);
                         N::WORLD::ACTIVATE_PHYSICS(o);
                         N::ENTITY::BREAK_ALL_OBJECT_FRAGMENT_BONES(o);
                         N::ENTITY::APPLY_FORCE_TO_ENTITY(o, 1, { launchDir.x * 38.0f, launchDir.y * 38.0f, 15.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f });
                         N::ENTITY::SET_ENTITY_VELOCITY(o, { launchDir.x * 36.0f, launchDir.y * 36.0f, 14.5f, 0.0f });
                     }
-                    if (s.explosiveMelee) {
+                    if (FG_SCOPE(s.explosiveMelee); s.explosiveMelee) {
                         N::WORLD::ADD_OWNED_EXPLOSION(player, op, 0, 0.7f, true, false, 0.25f);
                     }
                     N::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(o);
@@ -2557,15 +2650,15 @@ void tickFeatures() {
     }
 
     // Wanted, Law & Factions
-    if (s.neverWanted) {
+    if (FG_SCOPE(s.neverWanted); s.neverWanted) {
         shades::engine::rage::setWantedLevel(shades::engine::rage::getLocalPlayerPed(), 0);
         N::PLAYER::CLEAR_PLAYER_WANTED_LEVEL(player);
     }
-    if (s.antiArrest && N::PLAYER::IS_PLAYER_BEING_ARRESTED(player, false)) N::PLAYER::RESET_PLAYER_ARREST_STATE(player);
-    if (s.disablePoliceDispatch != g_prevDisablePolice) { N::WORLD::SET_POLICE_DISPATCH_DISABLED(s.disablePoliceDispatch); g_prevDisablePolice = s.disablePoliceDispatch; }
-    if (s.disableLawEscalation != g_prevDisableLawEsc) { N::PLAYER::_SET_LAW_INCIDENT_RESPONSE_DISABLED(s.disableLawEscalation); g_prevDisableLawEsc = s.disableLawEscalation; }
-    if (s.noCrimeReports) N::WORLD::SUPPRESS_CRIME_REPORTS_THIS_FRAME();
-    if (s.offDutyCops) {
+    if (FG_SCOPE(s.antiArrest); s.antiArrest && N::PLAYER::IS_PLAYER_BEING_ARRESTED(player, false)) N::PLAYER::RESET_PLAYER_ARREST_STATE(player);
+    if (FG_SCOPE(s.disablePoliceDispatch); s.disablePoliceDispatch != g_prevDisablePolice) { N::WORLD::SET_POLICE_DISPATCH_DISABLED(s.disablePoliceDispatch); g_prevDisablePolice = s.disablePoliceDispatch; }
+    if (FG_SCOPE(s.disableLawEscalation); s.disableLawEscalation != g_prevDisableLawEsc) { N::PLAYER::_SET_LAW_INCIDENT_RESPONSE_DISABLED(s.disableLawEscalation); g_prevDisableLawEsc = s.disableLawEscalation; }
+    if (FG_SCOPE(s.noCrimeReports); s.noCrimeReports) N::WORLD::SUPPRESS_CRIME_REPORTS_THIS_FRAME();
+    if (FG_SCOPE(s.offDutyCops); s.offDutyCops) {
         N::PLAYER::SET_RELATIONSHIP_GROUP_AFFECTS_WANTED_LEVEL(0x6F0783F5u, false);
         N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(0, 0xA49E591Cu, 0x6F0783F5u);
         N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(0, 0x6F0783F5u, 0xA49E591Cu);
@@ -2580,7 +2673,7 @@ void tickFeatures() {
         N::PED::SET_PED_RELATIONSHIP_GROUP_HASH(player, data::kFactions[idx].hash);
         g_prevFactionIdx = idx;
     }
-    if (s.friendlyGangs) {
+    if (FG_SCOPE(s.friendlyGangs); s.friendlyGangs) {
         Hash pg = N::PED::GET_PED_RELATIONSHIP_GROUP_HASH(player);
         for (uint32_t gh : data::kGangGroupHashes) {
             N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(1, gh, pg);
@@ -2592,7 +2685,7 @@ void tickFeatures() {
         for (uint32_t gh : data::kGangGroupHashes) N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(3, gh, pg);
         g_prevFriendlyGangs = false;
     }
-    if (s.gangWars) {
+    if (FG_SCOPE(s.gangWars); s.gangWars) {
         constexpr int gn = (int)(sizeof(data::kGangGroupHashes) / sizeof(data::kGangGroupHashes[0]));
         for (int a = 0; a < gn; ++a)
             for (int b = a + 1; b < gn; ++b) {
@@ -2623,13 +2716,13 @@ void tickFeatures() {
         g_prevWantedLevel = s.wantedLevel;
     }
     if (s.wantedDifficulty >= 0.0f) N::PLAYER::SET_WANTED_LEVEL_DIFFICULTY(player, s.wantedDifficulty);
-    if (s.stormtrooperAi) N::PED::SET_ACCURACY_AGAINST_LOCAL_PLAYER_MODIFIER(player, 0.05f);
+    if (FG_SCOPE(s.stormtrooperAi); s.stormtrooperAi) N::PED::SET_ACCURACY_AGAINST_LOCAL_PLAYER_MODIFIER(player, 0.05f);
 
     // Actions, Armour & QOL
-    if (s.drunkWalk || g_prevDrunkWalk) { N::PED::SET_PED_DRUNKNESS(player, s.drunkWalk ? 1 : 0, s.drunkWalk ? 1.0f : 0.0f); g_prevDrunkWalk = s.drunkWalk; }
-    if (s.injuredLimp || g_prevInjuredLimp) { N::PED::FAKE_SET_PED_LOCO_INJURED(player, s.injuredLimp, 1.0f); g_prevInjuredLimp = s.injuredLimp; }
-    if (s.combatActionStance || g_prevCombatAction) { N::PED::SET_PED_USING_ACTION_MODE(player, s.combatActionStance, -1); g_prevCombatAction = s.combatActionStance; }
-    if (s.inf6SlotArmour) {
+    if (FG_SCOPE(s.drunkWalk); s.drunkWalk || g_prevDrunkWalk) { N::PED::SET_PED_DRUNKNESS(player, s.drunkWalk ? 1 : 0, s.drunkWalk ? 1.0f : 0.0f); g_prevDrunkWalk = s.drunkWalk; }
+    if (FG_SCOPE(s.injuredLimp); s.injuredLimp || g_prevInjuredLimp) { N::PED::FAKE_SET_PED_LOCO_INJURED(player, s.injuredLimp, 1.0f); g_prevInjuredLimp = s.injuredLimp; }
+    if (FG_SCOPE(s.combatActionStance); s.combatActionStance || g_prevCombatAction) { N::PED::SET_PED_USING_ACTION_MODE(player, s.combatActionStance, -1); g_prevCombatAction = s.combatActionStance; }
+    if (FG_SCOPE(s.inf6SlotArmour); s.inf6SlotArmour) {
         for (int sl = 0; sl < 6; ++sl) {
             float mx = N::PED::GET_PED_MAX_ARMOUR_IN_SLOT(player, sl);
             if (mx > 0.0f) N::PED::SET_PED_ARMOUR_IN_SLOT(player, mx, sl);
@@ -2640,38 +2733,38 @@ void tickFeatures() {
         float dm = kDefScale[std::clamp(s.defenseTierIdx, 0, 3)];
         if (s.defenseTierIdx != 0) for (int dt = 0; dt < 19; ++dt) N::PLAYER::_SET_PLAYER_DEFENSE_TYPE_MODIFIER(0, dt, dm);
     }
-    if (s.upperBodyOnly || g_prevUpperBodyOnly) { N::PED::SET_PED_UPPER_BODY_DAMAGE_ONLY(player, s.upperBodyOnly); g_prevUpperBodyOnly = s.upperBodyOnly; }
-    if (s.infWaterEndurance) N::PED::SET_PED_MAX_TIME_IN_WATER(player, 99999.0f);
-    if (s.noDownedWrithing) { N::PED::DISABLE_PED_INJURED_ON_GROUND_BEHAVIOUR(player); N::PED::SET_PED_CAN_BE_TARGETED_WHEN_INJURED(player, false); }
-    if (s.antiGrapple && N::PED::GET_PED_IS_BEING_GRAPPLED(player)) {
+    if (FG_SCOPE(s.upperBodyOnly); s.upperBodyOnly || g_prevUpperBodyOnly) { N::PED::SET_PED_UPPER_BODY_DAMAGE_ONLY(player, s.upperBodyOnly); g_prevUpperBodyOnly = s.upperBodyOnly; }
+    if (FG_SCOPE(s.infWaterEndurance); s.infWaterEndurance) N::PED::SET_PED_MAX_TIME_IN_WATER(player, 99999.0f);
+    if (FG_SCOPE(s.noDownedWrithing); s.noDownedWrithing) { N::PED::DISABLE_PED_INJURED_ON_GROUND_BEHAVIOUR(player); N::PED::SET_PED_CAN_BE_TARGETED_WHEN_INJURED(player, false); }
+    if (FG_SCOPE(s.antiGrapple); s.antiGrapple && N::PED::GET_PED_IS_BEING_GRAPPLED(player)) {
         Ped g = N::PED::_GET_PED_GRAPPLER(player);
         if (g.valid()) N::PED::SET_PED_TO_RAGDOLL(g, 1500, 2500);
-        N::PED::CLEAR_PED_TASKS_IMMEDIATELY(player);
+        FW::CLEAR_PED_TASKS_IMMEDIATELY(player);
     }
-    if (s.antiCarjack && N::PED::IS_PED_BEING_JACKED(player)) {
+    if (FG_SCOPE(s.antiCarjack); s.antiCarjack && N::PED::IS_PED_BEING_JACKED(player)) {
         Ped j = N::PED::GET_PEDS_JACKER(player);
         if (j.valid()) N::PED::SET_PED_TO_RAGDOLL(j, 2000, 3000);
     }
-    if (s.handsFreeAutoWalk && !inVeh) N::PLAYER::SIMULATE_PLAYER_INPUT_GAIT(0, 2.0f, 150, 0.0f, false, false);
+    if (FG_SCOPE(s.handsFreeAutoWalk); s.handsFreeAutoWalk && !inVeh) N::PLAYER::SIMULATE_PLAYER_INPUT_GAIT(0, 2.0f, 150, 0.0f, false, false);
     if (s.capsuleModeIdx == 1) N::PED::SET_PED_CAPSULE(player, 0.18f, true);
     else if (s.capsuleModeIdx == 2) N::PED::SET_PED_CAPSULE(player, 1.35f, true);
-    if (s.stiffNoIk || g_prevStiffNoIk) { N::PED::_INVERSE_KINEMATICS_SET_DISABLED_FOR_PED(player, 0, s.stiffNoIk); g_prevStiffNoIk = s.stiffNoIk; }
-    if (s.spotlessClean || g_prevSpotlessClean) { N::PED::SET_ENABLE_PED_ENVEFF_SCALE(player, !s.spotlessClean); g_prevSpotlessClean = s.spotlessClean; }
-    if (s.ignoreAutoDoors || g_prevIgnoreAutoDoors) { N::PED::SET_PED_IS_IGNORED_BY_AUTO_OPEN_DOORS(player, s.ignoreAutoDoors); g_prevIgnoreAutoDoors = s.ignoreAutoDoors; }
-    if (s.disableVibration) N::PAD::STOP_CONTROL_SHAKE(0);
+    if (FG_SCOPE(s.stiffNoIk); s.stiffNoIk || g_prevStiffNoIk) { N::PED::_INVERSE_KINEMATICS_SET_DISABLED_FOR_PED(player, 0, s.stiffNoIk); g_prevStiffNoIk = s.stiffNoIk; }
+    if (FG_SCOPE(s.spotlessClean); s.spotlessClean || g_prevSpotlessClean) { N::PED::SET_ENABLE_PED_ENVEFF_SCALE(player, !s.spotlessClean); g_prevSpotlessClean = s.spotlessClean; }
+    if (FG_SCOPE(s.ignoreAutoDoors); s.ignoreAutoDoors || g_prevIgnoreAutoDoors) { N::PED::SET_PED_IS_IGNORED_BY_AUTO_OPEN_DOORS(player, s.ignoreAutoDoors); g_prevIgnoreAutoDoors = s.ignoreAutoDoors; }
+    if (FG_SCOPE(s.disableVibration); s.disableVibration) N::PAD::STOP_CONTROL_SHAKE(0);
 
     // Partner & Bodyguard Maintenance
-    if (s.partnerGodMode || s.partnerInfAmmo || s.partnerOverdrive) {
+    if (FG_SCOPE(s.partnerGodMode); s.partnerGodMode || s.partnerInfAmmo || s.partnerOverdrive) {
         Ped part = N::PLAYER::VI_GET_SECONDARY_PLAYER_PED();
         if (part.valid() && N::ENTITY::DOES_ENTITY_EXIST(part)) {
-            if (s.partnerGodMode) { N::ENTITY::SET_ENTITY_INVINCIBLE(part, true); N::PED::_SET_HEALTH_RECHARGE_MULTIPLIER(part, 10.0f); }
-            if (s.partnerInfAmmo) { N::WEAPON::SET_PED_INFINITE_AMMO_ALL(part, true); N::WEAPON::SET_PED_INFINITE_AMMO_CLIP(part, true); }
-            if (s.partnerOverdrive) { N::PED::SET_PED_ACCURACY(part, 100); N::PED::SET_PED_CAN_RAGDOLL(part, false); N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(part, 0.0f); }
+            if (FG_SCOPE(s.partnerGodMode); s.partnerGodMode) { N::ENTITY::SET_ENTITY_INVINCIBLE(part, true); N::PED::_SET_HEALTH_RECHARGE_MULTIPLIER(part, 10.0f); }
+            if (FG_SCOPE(s.partnerInfAmmo); s.partnerInfAmmo) { N::WEAPON::SET_PED_INFINITE_AMMO_ALL(part, true); N::WEAPON::SET_PED_INFINITE_AMMO_CLIP(part, true); }
+            if (FG_SCOPE(s.partnerOverdrive); s.partnerOverdrive) { N::PED::SET_PED_ACCURACY(part, 100); N::PED::SET_PED_CAN_RAGDOLL(part, false); N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(part, 0.0f); }
         }
     }
 
     // ---- 2. TELEPORT / NOCLIP / FREEZE (KB + Full XInput Controller) ----
-    if (s.noclip && !s.sceneStudioCam) {
+    if (FG_SCOPE(s.noclip); s.noclip && !s.sceneStudioCam) {
         N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, true);
         N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(moveEnt, false, false);
         const bool padFly = featPad.connected && !g_menuOpen.load();
@@ -2709,12 +2802,12 @@ void tickFeatures() {
     } else if (g_prevNoclip) {
         N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, false);
         N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(moveEnt, true, true);
-        if (s.noclipGroundSnap) safeTeleportEntity(moveEnt, N::ENTITY::GET_ENTITY_COORDS(moveEnt, true), true);
+        if (FG_SCOPE(s.noclipGroundSnap); s.noclipGroundSnap) safeTeleportEntity(moveEnt, N::ENTITY::GET_ENTITY_COORDS(moveEnt, true), true);
     }
     g_prevNoclip = (s.noclip && !s.sceneStudioCam);
 
-    if (s.freezePos || g_prevFreeze) { N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, s.freezePos); g_prevFreeze = s.freezePos; }
-    if (s.zeroPlayerGravity && !inVeh && !s.noclip) {
+    if (FG_SCOPE(s.freezePos); s.freezePos || g_prevFreeze) { N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, s.freezePos); g_prevFreeze = s.freezePos; }
+    if (FG_SCOPE(s.zeroPlayerGravity); s.zeroPlayerGravity && !inVeh && !s.noclip) {
         // Pure velocity buoyancy (avoids faulting PED::SET_PED_GRAVITY 0x495269F5600BB849)
         Vec3 zv = N::ENTITY::GET_ENTITY_VELOCITY(player);
         float nz = std::clamp(zv.z + 0.34f, -0.35f, 2.2f);
@@ -2723,19 +2816,19 @@ void tickFeatures() {
     } else if (g_prevZeroG) {
         g_prevZeroG = false;
     }
-    if (s.lockInteriorRoom) {
+    if (FG_SCOPE(s.lockInteriorRoom); s.lockInteriorRoom) {
         int iid = N::INTERIOR::GET_INTERIOR_FROM_ENTITY(player);
         if (N::INTERIOR::IS_VALID_INTERIOR(iid)) N::INTERIOR::RETAIN_ENTITY_IN_INTERIOR(player, iid);
     }
-    if (s.pauseMapZoomLock != g_prevPauseMapZoom) { N::MAP::_SET_PAUSEMAP_ZOOM_LOCK(s.pauseMapZoomLock); g_prevPauseMapZoom = s.pauseMapZoomLock; }
+    if (FG_SCOPE(s.pauseMapZoomLock); s.pauseMapZoomLock != g_prevPauseMapZoom) { N::MAP::_SET_PAUSEMAP_ZOOM_LOCK(s.pauseMapZoomLock); g_prevPauseMapZoom = s.pauseMapZoomLock; }
 
     // ---- 3. WEAPONS, SPECIAL GUNS, GRAVITY GUN & AIM ASSIST ----
-    if (s.noReload || g_prevNoReload) {
+    if (FG_SCOPE(s.noReload); s.noReload || g_prevNoReload) {
         if (localPedPtr) shades::engine::rage::wepSetInfClip(localPedPtr, s.noReload);
         N::WEAPON::SET_PED_INFINITE_AMMO_CLIP(player, s.noReload);
         g_prevNoReload = s.noReload;
     }
-    if (s.infAllAmmo || g_prevInfAllAmmo) {
+    if (FG_SCOPE(s.infAllAmmo); s.infAllAmmo || g_prevInfAllAmmo) {
         if (localPedPtr) shades::engine::rage::wepSetInfAmmo(localPedPtr, s.infAllAmmo);
         N::WEAPON::SET_PED_INFINITE_AMMO_ALL(player, s.infAllAmmo);
         g_prevInfAllAmmo = s.infAllAmmo;
@@ -2743,13 +2836,13 @@ void tickFeatures() {
     Hash curWep = 0;
     if (s.specialGunIdx > 0) N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWep);
     if (s.accuracyFloor > 0.01f) N::PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER(0, s.accuracyFloor);
-    if (s.hideHeldWeapon || g_prevHideHeldWeapon) { N::WEAPON::SET_PED_CURRENT_WEAPON_VISIBLE(player, !s.hideHeldWeapon); g_prevHideHeldWeapon = s.hideHeldWeapon; }
-    if (s.flashlightAlwaysOn) {
+    if (FG_SCOPE(s.hideHeldWeapon); s.hideHeldWeapon || g_prevHideHeldWeapon) { N::WEAPON::SET_PED_CURRENT_WEAPON_VISIBLE(player, !s.hideHeldWeapon); g_prevHideHeldWeapon = s.hideHeldWeapon; }
+    if (FG_SCOPE(s.flashlightAlwaysOn); s.flashlightAlwaysOn) {
         Object wo = N::WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX(player, 0);
         if (wo.valid()) N::WEAPON::SET_CUTSCENES_WEAPON_FLASHLIGHT_ON_THIS_FRAME(wo, true);
     }
     if (std::fabs(s.bulletImpactVfxScale - 1.0f) > 0.01f) N::GRAPHICS::SET_PARTICLE_FX_BULLET_IMPACT_SCALE(s.bulletImpactVfxScale);
-    if (s.autoExtinguishFire) N::WORLD::STOP_FIRE_IN_RANGE(pPos, 10.0f);
+    if (FG_SCOPE(s.autoExtinguishFire); s.autoExtinguishFire) N::WORLD::STOP_FIRE_IN_RANGE(pPos, 10.0f);
     if (g_prevTargetingMode >= 0 && s.gameTargetingModeIdx != g_prevTargetingMode) {
         N::PLAYER::SET_PLAYER_TARGETING_MODE(s.gameTargetingModeIdx, false);
     }
@@ -2767,10 +2860,10 @@ void tickFeatures() {
     }
 
     // Active Trophy System & Return-to-Sender Projectile Shield
-    if (s.trophySystem || s.returnToSenderShield) {
+    if (FG_SCOPE(s.trophySystem); s.trophySystem || s.returnToSenderShield) {
         static constexpr uint32_t kProjTypes[] = { 0xB1CA77B1u, 0x93E220BDu, 0x2C3731D9u, 0xA284510Bu, 0x63AB0442u };
         for (uint32_t pt : kProjTypes) {
-            if (s.returnToSenderShield) {
+            if (FG_SCOPE(s.returnToSenderShield); s.returnToSenderShield) {
                 Entity proj{}; float pp4[4]{};
                 if (N::WEAPON::GET_PROJECTILE_OF_PROJECTILE_TYPE_WITHIN_DISTANCE(player, pt, 16.0f, pp4, &proj, false, false) && proj.valid()) {
                     Vec3 pp{ pp4[0], pp4[1], pp4[2], 0.0f };
@@ -2779,7 +2872,7 @@ void tickFeatures() {
                     N::WEAPON::REMOVE_ALL_PROJECTILES_OF_TYPE(pt, false);
                 }
             }
-            if (s.trophySystem) N::WEAPON::REMOVE_ALL_PROJECTILES_OF_TYPE(pt, false);
+            if (FG_SCOPE(s.trophySystem); s.trophySystem) N::WEAPON::REMOVE_ALL_PROJECTILES_OF_TYPE(pt, false);
         }
     }
 
@@ -2918,7 +3011,7 @@ void tickFeatures() {
     }
 
     // Gravity Gun
-    if (s.gravityGun && isAiming) {
+    if (FG_SCOPE(s.gravityGun); s.gravityGun && isAiming) {
         if (!g_gravHeldEnt.valid() || !N::ENTITY::DOES_ENTITY_EXIST(g_gravHeldEnt)) {
             Entity aimed{};
             if (N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && aimed != player && aimed != veh) g_gravHeldEnt = aimed;
@@ -2934,13 +3027,13 @@ void tickFeatures() {
     }
 
     // Pure-Native Aim Assist (ADS)
-    if (s.aimAssistAds && isAiming) {
+    if (FG_SCOPE(s.aimAssistAds); s.aimAssistAds && isAiming) {
         Vec3 camPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
         float bestMetric = 1e9f; Vec3 bestAim{}; bool found = false;
         for (int i = 0; i < pedN; ++i) {
             Ped p(g_pedBuf[i]);
             if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p)) continue;
-            if (s.aimIgnoreAllies && N::PED::IS_PED_FRIENDLY_WITH(player, p)) continue;
+            if (FG_SCOPE(s.aimIgnoreAllies); s.aimIgnoreAllies && N::PED::IS_PED_FRIENDLY_WITH(player, p)) continue;
             Vec3 tp = N::ENTITY::GET_ENTITY_COORDS(p, true);
             tp.z += (s.aimTargetZoneIdx == 0 ? 0.65f : 0.25f);
             Vec3 diff = vSub(tp, camPos);
@@ -2950,7 +3043,7 @@ void tickFeatures() {
             float dot = std::clamp(dn.x * fwd.x + dn.y * fwd.y + dn.z * fwd.z, -1.0f, 1.0f);
             float angDeg = std::acos(dot) * (180.0f / kPi);
             if (angDeg > s.aimFovDeg) continue;
-            if (s.aimLosCheck) {
+            if (FG_SCOPE(s.aimLosCheck); s.aimLosCheck) {
                 int sh = N::SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(camPos, tp, 1, moveEnt, 7);
                 int hit = 0; float e4[4]{}, n4[4]{}; Entity he{};
                 N::SHAPETEST::GET_SHAPE_TEST_RESULT(sh, &hit, e4, n4, &he, true);
@@ -2967,10 +3060,10 @@ void tickFeatures() {
     }
 
     // ---- 4. VEHICLES CONTINUOUS FEATURES ----
-    if (s.vehSeatbelt) N::PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(player, 1);
+    if (FG_SCOPE(s.vehSeatbelt); s.vehSeatbelt) N::PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(player, 1);
     if (inVeh) {
         void* curVehPtr = shades::engine::rage::getCurrentVehicle();
-        if (s.vehInvincible || g_prevVehInvinc) {
+        if (FG_SCOPE(s.vehInvincible); s.vehInvincible || g_prevVehInvinc) {
             if (curVehPtr) shades::engine::rage::setEntityAllProofs(curVehPtr, s.vehInvincible);
             N::ENTITY::SET_ENTITY_INVINCIBLE(veh, s.vehInvincible);
             N::VEHICLE::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(veh, !s.vehInvincible);
@@ -2980,24 +3073,24 @@ void tickFeatures() {
             N::VEHICLE::SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS(veh, s.vehInvincible);
             g_prevVehInvinc = s.vehInvincible;
         }
-        if (s.vehInvincible || s.vehBulletproofTyres) N::VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(veh, false);
-        if (s.vehInfFuel) N::VEHICLE::SET_VEHICLE_FUEL_FRACTION(veh, 1.0f);
-        if (s.vehNoEngineFires) {
+        if (FG_SCOPE(s.vehInvincible); s.vehInvincible || s.vehBulletproofTyres) N::VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(veh, false);
+        if (FG_SCOPE(s.vehInfFuel); s.vehInfFuel) N::VEHICLE::SET_VEHICLE_FUEL_FRACTION(veh, 1.0f);
+        if (FG_SCOPE(s.vehNoEngineFires); s.vehNoEngineFires) {
             N::VEHICLE::SET_DISABLE_VEHICLE_ENGINE_FIRES(veh, true);
             N::VEHICLE::SET_DISABLE_VEHICLE_PETROL_TANK_FIRES(veh, true);
         }
-        if (s.vehNoContactExplode) N::VEHICLE::SET_ALLOW_VEHICLE_EXPLODES_ON_CONTACT(veh, false);
-        if (s.vehAutoSkipHotwire) { N::VEHICLE::SET_VEHICLE_NEEDS_HOTWIRE(veh, false); N::VEHICLE::SET_VEHICLE_ENGINE_ON(veh, true, true, false); }
-        if (s.vehAutoRepairClean) {
+        if (FG_SCOPE(s.vehNoContactExplode); s.vehNoContactExplode) N::VEHICLE::SET_ALLOW_VEHICLE_EXPLODES_ON_CONTACT(veh, false);
+        if (FG_SCOPE(s.vehAutoSkipHotwire); s.vehAutoSkipHotwire) { N::VEHICLE::SET_VEHICLE_NEEDS_HOTWIRE(veh, false); N::VEHICLE::SET_VEHICLE_ENGINE_ON(veh, true, true, false); }
+        if (FG_SCOPE(s.vehAutoRepairClean); s.vehAutoRepairClean) {
             if (curVehPtr) shades::engine::rage::vehicleRepairSilent(curVehPtr);
             N::VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
         }
-        if (s.vehAutoFlip && N::ENTITY::IS_ENTITY_UPSIDEDOWN(veh)) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
-        if (s.vehAntiMissileLock) N::VEHICLE::SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON(veh, false);
-        if (s.vehNoEngineWear) N::VEHICLE::SET_VEHICLE_ENGINE_CAN_DEGRADE(veh, false);
-        if (s.boatNeverSinks) N::VEHICLE::SET_BOAT_SINKS_WHEN_WRECKED(veh, false);
-        if (s.vehInvisible || g_prevVehInvisible) { N::ENTITY::SET_ENTITY_VISIBLE(veh, !s.vehInvisible); g_prevVehInvisible = s.vehInvisible; }
-        if (s.vehGhost) { N::ENTITY::SET_ENTITY_ALPHA(veh, 102, false); g_prevVehGhost = true; }
+        if (FG_SCOPE(s.vehAutoFlip); s.vehAutoFlip && N::ENTITY::IS_ENTITY_UPSIDEDOWN(veh)) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
+        if (FG_SCOPE(s.vehAntiMissileLock); s.vehAntiMissileLock) N::VEHICLE::SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON(veh, false);
+        if (FG_SCOPE(s.vehNoEngineWear); s.vehNoEngineWear) N::VEHICLE::SET_VEHICLE_ENGINE_CAN_DEGRADE(veh, false);
+        if (FG_SCOPE(s.boatNeverSinks); s.boatNeverSinks) N::VEHICLE::SET_BOAT_SINKS_WHEN_WRECKED(veh, false);
+        if (FG_SCOPE(s.vehInvisible); s.vehInvisible || g_prevVehInvisible) { N::ENTITY::SET_ENTITY_VISIBLE(veh, !s.vehInvisible); g_prevVehInvisible = s.vehInvisible; }
+        if (FG_SCOPE(s.vehGhost); s.vehGhost) { N::ENTITY::SET_ENTITY_ALPHA(veh, 102, false); g_prevVehGhost = true; }
         else if (g_prevVehGhost) { N::ENTITY::RESET_ENTITY_ALPHA(veh); g_prevVehGhost = false; }
         if (s.vehDirtOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, s.vehDirtOverride);
         if (s.vehMudOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_MUD_LEVEL(veh, s.vehMudOverride);
@@ -3008,49 +3101,49 @@ void tickFeatures() {
         if (std::fabs(s.vehPowerMult - 1.0f) > 0.05f) N::VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE(veh, s.vehPowerMult);
         if (s.vehSpeedLimiter > 1.0f) N::ENTITY::SET_ENTITY_MAX_SPEED(veh, s.vehSpeedLimiter);
         if (s.gearboxLockIdx > 0) N::VEHICLE::_SET_VEHICLE_GEAR_RANGE(veh, s.gearboxLockIdx, s.gearboxLockIdx);
-        if (s.burnoutMode || g_prevVehBurnout) { N::VEHICLE::SET_VEHICLE_BURNOUT(veh, s.burnoutMode); g_prevVehBurnout = s.burnoutMode; }
-        if (s.handbrakeLock || g_prevVehHandbrake) { N::VEHICLE::SET_VEHICLE_HANDBRAKE(veh, s.handbrakeLock); g_prevVehHandbrake = s.handbrakeLock; }
-        if (s.vehBrakeLock || g_prevVehBrakeLock) { N::VEHICLE::_SET_VEHICLE_BRAKE_LOCK(veh, s.vehBrakeLock); g_prevVehBrakeLock = s.vehBrakeLock; }
-        if (s.superBrake && (N::PAD::IS_CONTROL_PRESSED(0, joaat("input_veh_brake")) || (GetAsyncKeyState(VK_SPACE) & 0x8000))) {
+        if (FG_SCOPE(s.burnoutMode); s.burnoutMode || g_prevVehBurnout) { N::VEHICLE::SET_VEHICLE_BURNOUT(veh, s.burnoutMode); g_prevVehBurnout = s.burnoutMode; }
+        if (FG_SCOPE(s.handbrakeLock); s.handbrakeLock || g_prevVehHandbrake) { N::VEHICLE::SET_VEHICLE_HANDBRAKE(veh, s.handbrakeLock); g_prevVehHandbrake = s.handbrakeLock; }
+        if (FG_SCOPE(s.vehBrakeLock); s.vehBrakeLock || g_prevVehBrakeLock) { N::VEHICLE::_SET_VEHICLE_BRAKE_LOCK(veh, s.vehBrakeLock); g_prevVehBrakeLock = s.vehBrakeLock; }
+        if (FG_SCOPE(s.superBrake); s.superBrake && (N::PAD::IS_CONTROL_PRESSED(0, joaat("input_veh_brake")) || (GetAsyncKeyState(VK_SPACE) & 0x8000))) {
             N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, 0.0f);
             N::ENTITY::SET_ENTITY_VELOCITY(veh, { 0, 0, 0, 0 });
         }
-        if (s.boatKeepAnchorDriving) N::VEHICLE::SET_BOAT_ANCHOR(veh, true);
+        if (FG_SCOPE(s.boatKeepAnchorDriving); s.boatKeepAnchorDriving) N::VEHICLE::SET_BOAT_ANCHOR(veh, true);
         if (s.boatStabilityScalar >= 0.0f) N::VEHICLE::_SET_BOAT_STABILITY_SCALAR(veh, s.boatStabilityScalar);
-        if (s.ghostSirenTrafficPart) N::VEHICLE::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON(veh, true);
-        if (s.propSmashingRam) N::VEHICLE::SET_VEHICLE_ACT_AS_IF_HIGH_SPEED_FOR_FRAG_SMASHING(veh, true);
-        if (s.loweredStance || g_prevVehLowered) { N::VEHICLE::_SET_VEHICLE_LOWERED_SUSPENSION(veh, s.loweredStance); g_prevVehLowered = s.loweredStance; }
-        if (s.muscleWheelie || g_prevVehWheelie) { N::VEHICLE::SET_WHEELIE_ENABLED(veh, s.muscleWheelie); g_prevVehWheelie = s.muscleWheelie; }
-        if (s.slipstreamDraft || g_prevVehSlipstream) { N::VEHICLE::SET_ENABLE_VEHICLE_SLIPSTREAMING(s.slipstreamDraft); g_prevVehSlipstream = s.slipstreamDraft; }
-        if (s.doorsNeverBreak) for (int d = 0; d < 6; ++d) N::VEHICLE::SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(veh, d, false);
-        if (s.antiClimbHull) N::ENTITY::SET_CAN_CLIMB_ON_ENTITY(veh, false);
+        if (FG_SCOPE(s.ghostSirenTrafficPart); s.ghostSirenTrafficPart) N::VEHICLE::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON(veh, true);
+        if (FG_SCOPE(s.propSmashingRam); s.propSmashingRam) N::VEHICLE::SET_VEHICLE_ACT_AS_IF_HIGH_SPEED_FOR_FRAG_SMASHING(veh, true);
+        if (FG_SCOPE(s.loweredStance); s.loweredStance || g_prevVehLowered) { N::VEHICLE::_SET_VEHICLE_LOWERED_SUSPENSION(veh, s.loweredStance); g_prevVehLowered = s.loweredStance; }
+        if (FG_SCOPE(s.muscleWheelie); s.muscleWheelie || g_prevVehWheelie) { N::VEHICLE::SET_WHEELIE_ENABLED(veh, s.muscleWheelie); g_prevVehWheelie = s.muscleWheelie; }
+        if (FG_SCOPE(s.slipstreamDraft); s.slipstreamDraft || g_prevVehSlipstream) { N::VEHICLE::SET_ENABLE_VEHICLE_SLIPSTREAMING(s.slipstreamDraft); g_prevVehSlipstream = s.slipstreamDraft; }
+        if (FG_SCOPE(s.doorsNeverBreak); s.doorsNeverBreak) for (int d = 0; d < 6; ++d) N::VEHICLE::SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(veh, d, false);
+        if (FG_SCOPE(s.antiClimbHull); s.antiClimbHull) N::ENTITY::SET_CAN_CLIMB_ON_ENTITY(veh, false);
         if (s.vehFrictionOverride >= 0.0f) N::VEHICLE::SET_VEHICLE_FRICTION_OVERRIDE(veh, s.vehFrictionOverride);
-        if (s.heliFlightAssist) N::VEHICLE::_SET_HELI_FLIGHT_ASSIST(veh, true);
-        if (s.muteStallWarning) N::AUDIO::ENABLE_STALL_WARNING_SOUNDS(veh, false);
-        if (s.boatAnchorLock) N::VEHICLE::SET_BOAT_ANCHOR(veh, true);
-        if (s.boatIgnoreShallow) N::VEHICLE::SET_BOAT_IGNORE_LAND_PROBES(veh, true);
-        if (s.vehHoodView || g_prevVehHoodView) { N::CAMERA::FORCE_HOOD_VIEW(s.vehHoodView); g_prevVehHoodView = s.vehHoodView; }
+        if (FG_SCOPE(s.heliFlightAssist); s.heliFlightAssist) N::VEHICLE::_SET_HELI_FLIGHT_ASSIST(veh, true);
+        if (FG_SCOPE(s.muteStallWarning); s.muteStallWarning) N::AUDIO::ENABLE_STALL_WARNING_SOUNDS(veh, false);
+        if (FG_SCOPE(s.boatAnchorLock); s.boatAnchorLock) N::VEHICLE::SET_BOAT_ANCHOR(veh, true);
+        if (FG_SCOPE(s.boatIgnoreShallow); s.boatIgnoreShallow) N::VEHICLE::SET_BOAT_IGNORE_LAND_PROBES(veh, true);
+        if (FG_SCOPE(s.vehHoodView); s.vehHoodView || g_prevVehHoodView) { N::CAMERA::FORCE_HOOD_VIEW(s.vehHoodView); g_prevVehHoodView = s.vehHoodView; }
         if (s.headlightsModeIdx > 0) {
             N::VEHICLE::SET_VEHICLE_LIGHTS(veh, s.headlightsModeIdx == 1 ? 1 : 2);
             N::VEHICLE::SET_VEHICLE_FULLBEAM(veh, s.headlightsModeIdx == 3);
         }
-        if (s.cabinLight || g_prevCabinLight) { N::VEHICLE::SET_VEHICLE_INTERIORLIGHT(veh, s.cabinLight); g_prevCabinLight = s.cabinLight; }
-        if (s.hazardLights || g_prevHazardLights) {
+        if (FG_SCOPE(s.cabinLight); s.cabinLight || g_prevCabinLight) { N::VEHICLE::SET_VEHICLE_INTERIORLIGHT(veh, s.cabinLight); g_prevCabinLight = s.cabinLight; }
+        if (FG_SCOPE(s.hazardLights); s.hazardLights || g_prevHazardLights) {
             N::VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(veh, 0, s.hazardLights);
             N::VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(veh, 1, s.hazardLights);
             g_prevHazardLights = s.hazardLights;
         }
-        if (s.sirenActive) N::VEHICLE::SET_VEHICLE_SIREN(veh, true);
-        if (s.sirenNoDriver) N::AUDIO::SET_SIREN_WITH_NO_DRIVER(veh, true);
-        if (s.muteSirens) N::VEHICLE::SET_VEHICLE_HAS_MUTED_SIRENS(veh, true);
+        if (FG_SCOPE(s.sirenActive); s.sirenActive) N::VEHICLE::SET_VEHICLE_SIREN(veh, true);
+        if (FG_SCOPE(s.sirenNoDriver); s.sirenNoDriver) N::AUDIO::SET_SIREN_WITH_NO_DRIVER(veh, true);
+        if (FG_SCOPE(s.muteSirens); s.muteSirens) N::VEHICLE::SET_VEHICLE_HAS_MUTED_SIRENS(veh, true);
         if (s.elsLightbarStage > 0) N::VEHICLE::_SET_VEHICLE_EMERGENCY_LIGHT_STAGE(veh, s.elsLightbarStage);
-        if (s.taxiRoofLight) N::VEHICLE::_SET_TAXI_LIGHTS(veh, true);
-        if (s.forceHdVehicle) N::VEHICLE::SET_FORCE_HD_VEHICLE(veh, true);
-        if (s.untargetableAntiTheft) {
+        if (FG_SCOPE(s.taxiRoofLight); s.taxiRoofLight) N::VEHICLE::_SET_TAXI_LIGHTS(veh, true);
+        if (FG_SCOPE(s.forceHdVehicle); s.forceHdVehicle) N::VEHICLE::SET_FORCE_HD_VEHICLE(veh, true);
+        if (FG_SCOPE(s.untargetableAntiTheft); s.untargetableAntiTheft) {
             N::VEHICLE::SET_VEHICLE_CAN_BE_TARGETTED(veh, false);
             N::VEHICLE::SET_VEHICLE_NOT_STEALABLE_AMBIENTLY(veh, true);
         }
-        if (s.autoUnlockCopRadio) N::VEHICLE::SET_VEH_HAS_NORMAL_RADIO(veh);
+        if (FG_SCOPE(s.autoUnlockCopRadio); s.autoUnlockCopRadio) N::VEHICLE::SET_VEH_HAS_NORMAL_RADIO(veh);
         if (std::fabs(s.airBrakeDragMult - 1.0f) > 0.05f) N::PLAYER::SET_AIR_DRAG_MULTIPLIER_FOR_PLAYERS_VEHICLE(0, s.airBrakeDragMult);
         if (s.vtolNozzleTilt >= 0.0f) N::VEHICLE::SET_VEHICLE_FLIGHT_NOZZLE_POSITION(veh, s.vtolNozzleTilt);
         if (s.forkliftHeight >= 0.0f) N::VEHICLE::SET_FORKLIFT_FORK_HEIGHT(veh, s.forkliftHeight);
@@ -3059,28 +3152,28 @@ void tickFeatures() {
         if (std::fabs(s.stereoGain - 1.0f) > 0.02f) N::AUDIO::SET_ENTITY_RADIO_GAIN(veh, s.stereoGain, true);
         if (s.trainSpeedOverride >= 0.0f) { N::VEHICLE::SET_TRAIN_SPEED(veh, s.trainSpeedOverride); N::VEHICLE::SET_TRAIN_CRUISE_SPEED(veh, s.trainSpeedOverride); }
         if (!s.trainStopsAtStations) N::VEHICLE::SET_TRAIN_STOPS_FOR_STATIONS(veh, false);
-        if (s.trainDestruction) N::VEHICLE::SET_TRAIN_DESTRUCTION_ENABLED(veh, true);
+        if (FG_SCOPE(s.trainDestruction); s.trainDestruction) N::VEHICLE::SET_TRAIN_DESTRUCTION_ENABLED(veh, true);
 
         bool hornHeld = N::PAD::IS_CONTROL_PRESSED(0, joaat("input_veh_horn")) || ((GetAsyncKeyState('E') & 0x8000) != 0);
-        if (s.hornBoost && hornHeld) N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, s.hornBoostSpeed);
-        if (s.vehRocketHorn && N::PAD::IS_CONTROL_JUST_PRESSED(0, joaat("input_veh_horn"))) {
+        if (FG_SCOPE(s.hornBoost); s.hornBoost && hornHeld) N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, s.hornBoostSpeed);
+        if (FG_SCOPE(s.vehRocketHorn); s.vehRocketHorn && N::PAD::IS_CONTROL_JUST_PRESSED(0, joaat("input_veh_horn"))) {
             Vec3 vf = N::ENTITY::GET_ENTITY_FORWARD_VECTOR(veh);
             N::WORLD::ADD_OWNED_EXPLOSION(player, vAdd(pPos, vScale(vf, 12.0f)), 20, 1.0f, true, false, 0.25f);
         }
-        if (s.cruiseControl && !N::PAD::IS_CONTROL_PRESSED(0, joaat("input_veh_brake"))) {
+        if (FG_SCOPE(s.cruiseControl); s.cruiseControl && !N::PAD::IS_CONTROL_PRESSED(0, joaat("input_veh_brake"))) {
             N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, s.cruiseSpeedKmh / 3.6f);
         }
-        if (s.driveOnWater) {
+        if (FG_SCOPE(s.driveOnWater); s.driveOnWater) {
             float wz = 0.0f;
             if (N::WEATHER::GET_WATER_HEIGHT(pPos, &wz) && pPos.z < wz + 0.6f) {
                 N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(veh, { pPos.x, pPos.y, wz + 0.65f, 0 }, true, false, false, 0);
             }
         }
-        if (s.flamingTires && N::ENTITY::GET_ENTITY_SPEED(veh) > 3.0f) {
+        if (FG_SCOPE(s.flamingTires); s.flamingTires && N::ENTITY::GET_ENTITY_SPEED(veh) > 3.0f) {
             Vec3 back = N::ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(veh, { 0, -2.6f, -0.3f, 0 });
             N::WORLD::START_WORLD_FIRE(back);
         }
-        if (s.hydraulicsBounce) {
+        if (FG_SCOPE(s.hydraulicsBounce); s.hydraulicsBounce) {
             g_hydraulicsAccum += ft;
             if (g_hydraulicsAccum > 0.55f) {
                 Vec3 hv = N::ENTITY::GET_ENTITY_VELOCITY(veh);
@@ -3090,25 +3183,25 @@ void tickFeatures() {
                 }
             }
         }
-        if (s.dancingDoors) {
+        if (FG_SCOPE(s.dancingDoors); s.dancingDoors) {
             for (int d = 0; d < 6; ++d) {
                 float ang = 0.5f + 0.5f * std::sin(g_simTime * 5.0f + d * 1.1f);
                 N::VEHICLE::SET_VEHICLE_DOOR_CONTROL(veh, d, 1, ang);
             }
         }
-        if (s.dynamicUnderglow) {
+        if (FG_SCOPE(s.dynamicUnderglow); s.dynamicUnderglow) {
             int r, g, b; colorFromPreset(s.underglowColorIdx + 1, g_simTime, r, g, b);
             N::GRAPHICS::DRAW_LIGHT_WITH_RANGE({ pPos.x, pPos.y, pPos.z - 0.6f, 0 }, r, g, b, 6.0f, 8.0f);
         }
-        if (s.autopilotWaypoint && N::MAP::IS_WAYPOINT_ACTIVE()) {
+        if (FG_SCOPE(s.autopilotWaypoint); s.autopilotWaypoint && N::MAP::IS_WAYPOINT_ACTIVE()) {
             N::PED::TASK_VEHICLE_DRIVE_TO_COORD(player, veh, N::MAP::GET_WAYPOINT_COORDS(), s.autopilotSpeed);
-        } else if (s.chauffeurWander) {
+        } else if (FG_SCOPE(s.chauffeurWander); s.chauffeurWander) {
             N::PED::TASK_VEHICLE_DRIVE_WANDER(player, veh, s.autopilotSpeed);
         }
     }
 
     // Phase 8: Black Hole Gun & Shoot Vehicles Gun (Controller + KB reliable!)
-    if (s.blackHoleGun) {
+    if (FG_SCOPE(s.blackHoleGun); s.blackHoleGun) {
         const bool padAim = featPad.connected && !g_menuOpen.load() && featPad.lt > 0.35f;
         const bool aiming = N::PLAYER::IS_PLAYER_FREE_AIMING(0) || N::PED::IS_PED_SHOOTING(player) || padAim;
         if (aiming) {
@@ -3160,7 +3253,7 @@ void tickFeatures() {
     if (g_shootVehCooldown > 0) --g_shootVehCooldown;
     {
         const bool padShoot = featPad.connected && !g_menuOpen.load() && featPad.lt > 0.35f && featPad.rt > 0.55f;
-        if (s.shootVehiclesGun && g_shootVehCooldown <= 0 && (N::PED::IS_PED_SHOOTING(player) || padShoot)) {
+        if (FG_SCOPE(s.shootVehiclesGun); s.shootVehiclesGun && g_shootVehCooldown <= 0 && (N::PED::IS_PED_SHOOTING(player) || padShoot)) {
             Vec3 camF = camForwardVec();
             Vehicle ammoVeh{};
             float bestD = -1.0f;
@@ -3188,22 +3281,22 @@ void tickFeatures() {
     // ---- 5. WORLD, CHAOS SUBFOLDERS, EXPERIMENTAL SCRIPTS, ESP & CHAMS ----
     if (s.worldGravityIdx != g_prevWorldGravity) { N::WORLD::SET_GRAVITY_LEVEL(s.worldGravityIdx); g_prevWorldGravity = s.worldGravityIdx; }
     if (std::fabs(s.aiMeleeDamageScale - 1.0f) > 0.01f) N::PED::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER(s.aiMeleeDamageScale);
-    if (s.cityBlackout != g_prevCityBlackout) { N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(s.cityBlackout); g_prevCityBlackout = s.cityBlackout; }
-    if (s.calmCity) N::WORLD::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME();
-    if (s.allPedsFlee) N::PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME(player);
-    if (s.publicEnemyBullseye || g_prevPublicEnemy) { N::ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(player, s.publicEnemyBullseye); g_prevPublicEnemy = s.publicEnemyBullseye; }
+    if (FG_SCOPE(s.cityBlackout); s.cityBlackout != g_prevCityBlackout) { N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(s.cityBlackout); g_prevCityBlackout = s.cityBlackout; }
+    if (FG_SCOPE(s.calmCity); s.calmCity) N::WORLD::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME();
+    if (FG_SCOPE(s.allPedsFlee); s.allPedsFlee) N::PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME(player);
+    if (FG_SCOPE(s.publicEnemyBullseye); s.publicEnemyBullseye || g_prevPublicEnemy) { N::ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(player, s.publicEnemyBullseye); g_prevPublicEnemy = s.publicEnemyBullseye; }
 
     // Foliage Clearer & Navmesh Bubble & Dispatch Sanctuary
-    if (s.foliageClearerAura) {
+    if (FG_SCOPE(s.foliageClearerAura); s.foliageClearerAura) {
         if (g_vegSphereHandle == 0) g_vegSphereHandle = N::WORLD::ADD_VEG_MODIFIER_SPHERE(pPos, 18.0f, 1, -1, player);
     } else if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }
 
-    if (s.navmeshCrowdBubble) {
+    if (FG_SCOPE(s.navmeshCrowdBubble); s.navmeshCrowdBubble) {
         if (g_navBlockId == 0) g_navBlockId = N::WORLD::ADD_NAVMESH_BLOCKING_OBJECT(pPos, { 8.f, 8.f, 4.f, 0 }, 0.0f, 7);
         else N::WORLD::UPDATE_NAVMESH_BLOCKING_OBJECT(g_navBlockId, pPos, { 8.f, 8.f, 4.f, 0 }, 0.0f, 7);
     } else if (g_navBlockId != 0) { N::WORLD::REMOVE_NAVMESH_BLOCKING_OBJECT(&g_navBlockId); g_navBlockId = 0; }
 
-    if (s.policeFreeSanctuary) {
+    if (FG_SCOPE(s.policeFreeSanctuary); s.policeFreeSanctuary) {
         if (g_dispatchBlockId == 0) {
             g_dispatchVol = N::WORLD::_CREATE_VOLUME_BY_HASH(joaat("volSphere"), pPos, { 0,0,0,0 }, { 85.f, 85.f, 85.f, 0 });
             if (g_dispatchVol != 0) g_dispatchBlockId = N::WORLD::_ADD_DISPATCH_SPAWN_BLOCKING_AREA(g_dispatchVol);
@@ -3215,7 +3308,7 @@ void tickFeatures() {
     }
 
     // Meteor Shower
-    if (s.meteorShower) {
+    if (FG_SCOPE(s.meteorShower); s.meteorShower) {
         g_meteorAccum += ft;
         if (g_meteorAccum > 0.75f) {
             g_meteorAccum = 0.0f;
@@ -3226,7 +3319,7 @@ void tickFeatures() {
     }
 
     // Zeus Storm Aura
-    if (s.zeusStormAura) {
+    if (FG_SCOPE(s.zeusStormAura); s.zeusStormAura) {
         g_zeusAccum += ft;
         if (g_zeusAccum > 1.4f) {
             g_zeusAccum = 0.0f;
@@ -3259,13 +3352,13 @@ void tickFeatures() {
 
     // Pool Loop: Peds (Chaos Auras + Wildlife + Time-Freeze Bubble + Chams)
     Vec3 vortexPos = vAdd(pPos, vScale(fwd, 22.0f));
-    if (s.chams3d || s.playerOutlineGlow) {
+    if (FG_SCOPE(s.chams3d); s.chams3d || s.playerOutlineGlow) {
         N::GRAPHICS::SET_ENTITY_MASK_ENABLED(true);
         N::GRAPHICS::ENABLE_ENTITYMASK();
         shviSetEntityMaskLayerColor(0, 0.22f, 0.74f, 0.97f, 1.0f, (float)s.chamsHaloRadius, 1.0f);
         shviSetEntityMaskLayerColor(1, 0.95f, 0.25f, 0.35f, 1.0f, (float)s.chamsHaloRadius, 1.0f);
         shviSetEntityMaskLayerColor(2, 0.98f, 0.80f, 0.15f, 1.0f, (float)s.chamsHaloRadius, 1.0f);
-        if (s.playerOutlineGlow) N::GRAPHICS::SET_ENTITY_MASK_LAYER(player, 0);
+        if (FG_SCOPE(s.playerOutlineGlow); s.playerOutlineGlow) N::GRAPHICS::SET_ENTITY_MASK_LAYER(player, 0);
         g_prevChams = true;
     } else if (g_prevChams) {
         N::GRAPHICS::DISABLE_ENTITYMASK(); N::GRAPHICS::SET_ENTITY_MASK_ENABLED(false);
@@ -3280,12 +3373,12 @@ void tickFeatures() {
         float dist = vLen(diff);
         if (dist > s.espMaxDist && dist > 65.0f) continue;
 
-        if (s.chams3d && dist < s.espMaxDist) {
+        if (FG_SCOPE(s.chams3d); s.chams3d && dist < s.espMaxDist) {
             bool isAn = N::PED::GET_IS_ANIMAL(p);
             N::GRAPHICS::SET_ENTITY_MASK_LAYER(p, isAn ? 2 : (N::PED::IS_PED_IN_COMBAT(p, player) ? 1 : 0));
         }
         if (dist < 45.0f) {
-            if (s.bowlingBallCrowd && dist < 4.5f) {
+            if (FG_SCOPE(s.bowlingBallCrowd); s.bowlingBallCrowd && dist < 4.5f) {
                 // Intense Bowling Ball Crowd: blast nearby NPCs flying like bowling pins!
                 Vec3 pushDir = (dist > 0.15f) ? vNorm({ diff.x, diff.y, 0.0f, 0.0f }) : vNorm({ fwd.x, fwd.y, 0.0f, 0.0f });
                 float pSpd = vLen(N::ENTITY::GET_ENTITY_VELOCITY(moveEnt));
@@ -3295,21 +3388,21 @@ void tickFeatures() {
                 N::PED::SET_PED_TO_RAGDOLL(p, 2800, 4800);
                 N::ENTITY::SET_ENTITY_VELOCITY(p, { pushDir.x * power, pushDir.y * power, upSpd, 0.0f });
             }
-            if (s.hostileKillAura && dist < 18.0f && N::PED::IS_PED_IN_COMBAT(p, player)) N::PED::_FORCE_PED_DEATH(p, player, 0);
-            if (s.oneTapHeadshots) N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(p, 10.0f);
-            if (s.headshotLockOffset) N::ENTITY::_SET_ENTITY_LOCKON_POINT_OFFSET(p, { 0, 0, 0.55f, 0 });
-            if (s.targetLockThruCover) N::ENTITY::SET_ENTITY_CAN_BE_TARGETED_WITHOUT_LOS(p, true);
-            if (s.enemyBlanksAura) N::WEAPON::SET_PED_CHANCE_OF_FIRING_BLANKS(p, 1.0f, 1.0f);
-            if (s.enemiesDropWeapons) N::WEAPON::SET_PED_DROPS_WEAPONS_WHEN_DEAD(p, true);
-            if (s.drunkCityAura) N::PED::SET_PED_DRUNKNESS(p, 1, 1.0f);
-            if (s.pacifyHandsUpAura) N::PED::TASK_HANDS_UP(p, 2000, player);
-            if (s.piedPiperCrowd) N::PED::TASK_GO_TO_ENTITY(p, player, 2000, 3.0f, 2.5f);
-            if (s.stareDownAura) N::PED::TASK_TURN_PED_TO_FACE_ENTITY(p, player, 1500);
-            if (s.iceSlideCorpses) N::PED::SET_CORPSE_RAGDOLL_FRICTION(p, 0.01f);
-            if (s.muteNpcChatterAura) N::AUDIO::STOP_PED_SPEAKING(p, true);
-            if (s.muteScriptedNpcChatter) N::AUDIO::SET_IS_SCRIPTED_SPEECH_DISABLED(p, true);
-            if (s.hunterTrackingTrails) N::ENTITY::_ADD_ENTITY_TRACKING_TRAILS(p);
-            if (s.buoyantRagdolls && N::PED::IS_PED_RAGDOLL(p) && N::ENTITY::IS_ENTITY_IN_WATER(p)) {
+            if (FG_SCOPE(s.hostileKillAura); s.hostileKillAura && dist < 18.0f && N::PED::IS_PED_IN_COMBAT(p, player)) N::PED::_FORCE_PED_DEATH(p, player, 0);
+            if (FG_SCOPE(s.oneTapHeadshots); s.oneTapHeadshots) N::PED::_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER(p, 10.0f);
+            if (FG_SCOPE(s.headshotLockOffset); s.headshotLockOffset) N::ENTITY::_SET_ENTITY_LOCKON_POINT_OFFSET(p, { 0, 0, 0.55f, 0 });
+            if (FG_SCOPE(s.targetLockThruCover); s.targetLockThruCover) N::ENTITY::SET_ENTITY_CAN_BE_TARGETED_WITHOUT_LOS(p, true);
+            if (FG_SCOPE(s.enemyBlanksAura); s.enemyBlanksAura) N::WEAPON::SET_PED_CHANCE_OF_FIRING_BLANKS(p, 1.0f, 1.0f);
+            if (FG_SCOPE(s.enemiesDropWeapons); s.enemiesDropWeapons) N::WEAPON::SET_PED_DROPS_WEAPONS_WHEN_DEAD(p, true);
+            if (FG_SCOPE(s.drunkCityAura); s.drunkCityAura) N::PED::SET_PED_DRUNKNESS(p, 1, 1.0f);
+            if (FG_SCOPE(s.pacifyHandsUpAura); s.pacifyHandsUpAura) N::PED::TASK_HANDS_UP(p, 2000, player);
+            if (FG_SCOPE(s.piedPiperCrowd); s.piedPiperCrowd) N::PED::TASK_GO_TO_ENTITY(p, player, 2000, 3.0f, 2.5f);
+            if (FG_SCOPE(s.stareDownAura); s.stareDownAura) N::PED::TASK_TURN_PED_TO_FACE_ENTITY(p, player, 1500);
+            if (FG_SCOPE(s.iceSlideCorpses); s.iceSlideCorpses) N::PED::SET_CORPSE_RAGDOLL_FRICTION(p, 0.01f);
+            if (FG_SCOPE(s.muteNpcChatterAura); s.muteNpcChatterAura) N::AUDIO::STOP_PED_SPEAKING(p, true);
+            if (FG_SCOPE(s.muteScriptedNpcChatter); s.muteScriptedNpcChatter) N::AUDIO::SET_IS_SCRIPTED_SPEECH_DISABLED(p, true);
+            if (FG_SCOPE(s.hunterTrackingTrails); s.hunterTrackingTrails) N::ENTITY::_ADD_ENTITY_TRACKING_TRAILS(p);
+            if (FG_SCOPE(s.buoyantRagdolls); s.buoyantRagdolls && N::PED::IS_PED_RAGDOLL(p) && N::ENTITY::IS_ENTITY_IN_WATER(p)) {
                 N::ENTITY::APPLY_FORCE_TO_ENTITY(p, 1, { 0, 0, 1.6f, 0 }, { 0, 0, 0, 0 });
             }
             if ((s.tameWildlife || s.wildlifeTruce) && N::PED::GET_IS_ANIMAL(p)) {
@@ -3320,51 +3413,51 @@ void tickFeatures() {
                 else if (s.avianFlockIdx == 2) N::PED::TASK_FLY_TO_COORD(p, 18.0f, vAdd(pPos, vScale(fwd, 20.f)));
                 else N::PED::TASK_FLY_AWAY(p, player);
             }
-            if (s.npcRiotMode && !N::PED::IS_PED_IN_COMBAT(p)) N::PED::TASK_COMBAT_HATED_TARGETS(p, ep, 45.0f);
-            if (s.gangWars && !N::PED::IS_PED_IN_COMBAT(p) && !N::PED::GET_IS_ANIMAL(p) && dist < 35.0f) {
+            if (FG_SCOPE(s.npcRiotMode); s.npcRiotMode && !N::PED::IS_PED_IN_COMBAT(p)) N::PED::TASK_COMBAT_HATED_TARGETS(p, ep, 45.0f);
+            if (FG_SCOPE(s.gangWars); s.gangWars && !N::PED::IS_PED_IN_COMBAT(p) && !N::PED::GET_IS_ANIMAL(p) && dist < 35.0f) {
                 N::PED::TASK_COMBAT_HATED_TARGETS(p, ep, 45.0f);
             }
-            if (s.meleeAutoBlock && dist < 3.5f && N::PED::IS_PED_IN_MELEE_COMBAT(p) && N::PED::GET_MELEE_TARGET_FOR_PED(p) == player) {
+            if (FG_SCOPE(s.meleeAutoBlock); s.meleeAutoBlock && dist < 3.5f && N::PED::IS_PED_IN_MELEE_COMBAT(p) && N::PED::GET_MELEE_TARGET_FOR_PED(p) == player) {
                 N::PED::SET_PED_TO_RAGDOLL(p, 900, 1400);
                 N::ENTITY::SET_ENTITY_VELOCITY(p, vScale(vNorm(diff), 10.0f));
             }
-            if (s.noEnemyMeleeSwings && dist < 8.0f && N::PED::IS_PED_PERFORMING_MELEE_ACTION(p)) {
-                N::PED::CLEAR_PED_TASKS(p, false);
+            if (FG_SCOPE(s.noEnemyMeleeSwings); s.noEnemyMeleeSwings && dist < 8.0f && N::PED::IS_PED_PERFORMING_MELEE_ACTION(p)) {
+                FW::CLEAR_PED_TASKS(p, false);
             }
-            if (s.politeCarjack && dist < 6.0f && N::PED::IS_PED_IN_COMBAT(p, player) && !N::PED::IS_PED_IN_ANY_VEHICLE(p)) {
+            if (FG_SCOPE(s.politeCarjack); s.politeCarjack && dist < 6.0f && N::PED::IS_PED_IN_COMBAT(p, player) && !N::PED::IS_PED_IN_ANY_VEHICLE(p)) {
                 N::PED::SET_PED_COMBAT_ATTRIBUTES(p, 46, false);
                 N::PED::TASK_FLEE_PED(p, player, 0, 0);
             }
-            if (s.npcDanceParty && !N::PED::GET_IS_ANIMAL(p) && !N::PED::IS_PED_IN_ANY_VEHICLE(p) && dist < 32.0f) {
+            if (FG_SCOPE(s.npcDanceParty); s.npcDanceParty && !N::PED::GET_IS_ANIMAL(p) && !N::PED::IS_PED_IN_ANY_VEHICLE(p) && dist < 32.0f) {
                 const auto& dp = data::kEmotePresets[i % 14];
                 shades::engine::ScriptCtxGuard ctx;
                 if (!N::STREAMING::HAS_ANIM_DICT_LOADED(dp.dictHash)) N::STREAMING::REQUEST_ANIM_DICT(dp.dictHash);
-                else if (g_dancePartyAccum >= 2.0f) N::PED::TASK_PLAY_ANIM(p, dp.dictHash, dp.clipHash, 0.25f, 0.25f, -1, 1ull);
+                else if (g_dancePartyAccum >= 2.0f) FW::TASK_PLAY_ANIM(p, dp.dictHash, dp.clipHash, 0.25f, 0.25f, -1, 1ull);
             }
-            if (s.freezeNearbyWorld) N::ENTITY::FREEZE_ENTITY_POSITION(p, true);
-            if (s.worldZeroGFloat && dist < 42.0f && !N::PED::IS_PED_IN_ANY_VEHICLE(p)) {
+            if (FG_SCOPE(s.freezeNearbyWorld); s.freezeNearbyWorld) N::ENTITY::FREEZE_ENTITY_POSITION(p, true);
+            if (FG_SCOPE(s.worldZeroGFloat); s.worldZeroGFloat && dist < 42.0f && !N::PED::IS_PED_IN_ANY_VEHICLE(p)) {
                 // Safe pure-velocity zero-G buoyancy (never calls faulting SET_PED_GRAVITY)
                 if (!N::ENTITY::IS_ENTITY_IN_AIR(p)) N::PED::SET_PED_TO_RAGDOLL(p, 1200, 2200);
                 Vec3 pv = N::ENTITY::GET_ENTITY_VELOCITY(p);
                 float nz = std::clamp(pv.z + 0.55f, 1.1f, 3.4f);
                 N::ENTITY::SET_ENTITY_VELOCITY(p, { pv.x * 0.96f, pv.y * 0.96f, nz, 0.0f });
             }
-            if (s.tornadoVortex) {
+            if (FG_SCOPE(s.tornadoVortex); s.tornadoVortex) {
                 Vec3 toV = vSub(vortexPos, ep);
                 Vec3 tang = vNorm({ -toV.y, toV.x, 0, 0 });
                 N::ENTITY::SET_ENTITY_VELOCITY(p, vAdd(vScale(vNorm(toV), 14.f), vAdd(vScale(tang, 16.f), { 0, 0, 6.f, 0 })));
             }
-            if (s.repelForceField && dist < 24.0f) {
+            if (FG_SCOPE(s.repelForceField); s.repelForceField && dist < 24.0f) {
                 N::PED::SET_PED_TO_RAGDOLL(p, 1000, 2000);
                 N::ENTITY::SET_ENTITY_VELOCITY(p, vAdd(vScale(vNorm(diff), 22.f), { 0, 0, 6.f, 0 }));
             }
-            if (s.pedGravityOrbit && dist < 28.0f) {
+            if (FG_SCOPE(s.pedGravityOrbit); s.pedGravityOrbit && dist < 28.0f) {
                 float a = g_simTime * 1.8f + (float)i * 0.7f;
                 Vec3 tgt{ pPos.x + std::cos(a) * 6.5f, pPos.y + std::sin(a) * 6.5f, pPos.z + 2.8f, 0 };
                 N::ENTITY::SET_ENTITY_VELOCITY(p, vScale(vSub(tgt, ep), 5.0f));
             }
             // Experimental: Time-Freeze Bubble
-            if (s.expTimeFreezeBubble) {
+            if (FG_SCOPE(s.expTimeFreezeBubble); s.expTimeFreezeBubble) {
                 bool inside = (dist <= s.expBubbleRadius);
                 N::ENTITY::FREEZE_ENTITY_POSITION(p, inside);
             }
@@ -3382,14 +3475,14 @@ void tickFeatures() {
         if (runDistantLodThisTick && dist > 25.0f) N::VEHICLE::SET_VEHICLE_LOD_MULTIPLIER(v, 0.35f);
         if (dist > 75.0f) continue;
 
-        if (s.ghostThroughTraffic && inVeh && dist < 20.0f) N::ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(veh, v, true);
-        if (s.trafficPlowAura && inVeh && dist < 14.0f) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(diff), 28.f), { 0, 0, 8.f, 0 }));
-        if (s.impactShockwaveBumper && inVeh && dist < 12.0f && N::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING(veh)) {
+        if (FG_SCOPE(s.ghostThroughTraffic); s.ghostThroughTraffic && inVeh && dist < 20.0f) N::ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(veh, v, true);
+        if (FG_SCOPE(s.trafficPlowAura); s.trafficPlowAura && inVeh && dist < 14.0f) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(diff), 28.f), { 0, 0, 8.f, 0 }));
+        if (FG_SCOPE(s.impactShockwaveBumper); s.impactShockwaveBumper && inVeh && dist < 12.0f && N::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING(veh)) {
             N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(diff), 36.f), { 0, 0, 12.f, 0 }));
         }
-        if (s.quicksandTraffic) N::ENTITY::SET_ENTITY_MAX_SPEED(v, 2.0f);
-        if (s.freezeNearbyWorld) N::ENTITY::FREEZE_ENTITY_POSITION(v, true);
-        if (s.worldZeroGFloat && dist < 52.0f) {
+        if (FG_SCOPE(s.quicksandTraffic); s.quicksandTraffic) N::ENTITY::SET_ENTITY_MAX_SPEED(v, 2.0f);
+        if (FG_SCOPE(s.freezeNearbyWorld); s.freezeNearbyWorld) N::ENTITY::FREEZE_ENTITY_POSITION(v, true);
+        if (FG_SCOPE(s.worldZeroGFloat); s.worldZeroGFloat && dist < 52.0f) {
             // Safe pure-velocity zero-G float (never calls faulting SET_VEHICLE_GRAVITY)
             N::WORLD::ACTIVATE_PHYSICS(v);
             Vec3 vv = N::ENTITY::GET_ENTITY_VELOCITY(v);
@@ -3397,12 +3490,12 @@ void tickFeatures() {
             N::ENTITY::SET_ENTITY_VELOCITY(v, { vv.x * 0.97f, vv.y * 0.97f, nz, 0.0f });
             N::ENTITY::SET_ENTITY_ANGULAR_VELOCITY(v, { 0.12f, 0.09f, 0.16f, 0.0f });
         }
-        if (s.tornadoVortex && dist < 50.0f) {
+        if (FG_SCOPE(s.tornadoVortex); s.tornadoVortex && dist < 50.0f) {
             Vec3 toV = vSub(vortexPos, vp); Vec3 tang = vNorm({ -toV.y, toV.x, 0, 0 });
             N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(toV), 16.f), vAdd(vScale(tang, 18.f), { 0, 0, 7.f, 0 })));
         }
-        if (s.repelForceField && dist < 28.0f) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(diff), 28.f), { 0, 0, 8.f, 0 }));
-        if (s.vehicleMagnet && dist < 38.0f) {
+        if (FG_SCOPE(s.repelForceField); s.repelForceField && dist < 28.0f) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(vScale(vNorm(diff), 28.f), { 0, 0, 8.f, 0 }));
+        if (FG_SCOPE(s.vehicleMagnet); s.vehicleMagnet && dist < 38.0f) {
             float a = g_simTime * 1.4f + (float)i * 0.9f;
             Vec3 tgt{ pPos.x + std::cos(a) * 11.0f, pPos.y + std::sin(a) * 11.0f, pPos.z + 5.0f, 0 };
             N::ENTITY::SET_ENTITY_VELOCITY(v, vScale(vSub(tgt, vp), 4.0f));
@@ -3415,19 +3508,19 @@ void tickFeatures() {
             else if (s.trafficChaosIdx == 5) N::PED::TASK_EVERYONE_LEAVE_VEHICLE(v, false);
         }
         // Experimental: Time-Freeze Bubble
-        if (s.expTimeFreezeBubble) {
+        if (FG_SCOPE(s.expTimeFreezeBubble); s.expTimeFreezeBubble) {
             bool inside = (dist <= s.expBubbleRadius);
             N::ENTITY::FREEZE_ENTITY_POSITION(v, inside);
         }
         // Experimental: Domino Chain Traffic
-        if (s.expDominoTraffic && N::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING(v) && N::ENTITY::_GET_COLLISION_INTENSITY(v) > 2.0f) {
+        if (FG_SCOPE(s.expDominoTraffic); s.expDominoTraffic && N::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING(v) && N::ENTITY::_GET_COLLISION_INTENSITY(v) > 2.0f) {
             Vec3 vf = N::ENTITY::GET_ENTITY_FORWARD_VECTOR(v);
             N::ENTITY::APPLY_FORCE_TO_ENTITY(v, 1, vAdd(vScale(vf, s.expDominoImpulse * 0.5f), { 0, 0, 4.0f, 0 }), { 0, 0, 0, 0 });
         }
     }
 
     // Smart Loot Magnet
-    if (s.smartLootMagnet) {
+    if (FG_SCOPE(s.smartLootMagnet); s.smartLootMagnet) {
         for (int i = 0; i < objN; ++i) {
             Object o(g_objBuf[i]); if (!N::ENTITY::DOES_ENTITY_EXIST(o)) continue;
             if (!data::lookupLootByModel(N::ENTITY::GET_ENTITY_MODEL(o))) continue;
@@ -3440,16 +3533,16 @@ void tickFeatures() {
     }
 
     // Dance party timer
-    if (s.npcDanceParty) { g_dancePartyAccum += ft; if (g_dancePartyAccum > 2.05f) g_dancePartyAccum = 0.0f; }
+    if (FG_SCOPE(s.npcDanceParty); s.npcDanceParty) { g_dancePartyAccum += ft; if (g_dancePartyAccum > 2.05f) g_dancePartyAccum = 0.0f; }
     else g_dancePartyAccum = 2.0f;
 
     // Camera, Filters & Visuals (95 Timecycles, 16 Official Screen Filters, 4 FPS Presets, Focus FX)
-    if (s.nightVision != g_prevNightVision) {
+    if (FG_SCOPE(s.nightVision); s.nightVision != g_prevNightVision) {
         N::GRAPHICS::SET_NIGHTVISION(s.nightVision);
         g_prevNightVision = s.nightVision;
     }
-    if (s.focusScreenFx != g_prevFocusFx) {
-        if (s.focusScreenFx) N::GRAPHICS::ANIMPOSTFX_PLAY(0xC9B1AD37u, 0);
+    if (FG_SCOPE(s.focusScreenFx); s.focusScreenFx != g_prevFocusFx) {
+        if (FG_SCOPE(s.focusScreenFx); s.focusScreenFx) N::GRAPHICS::ANIMPOSTFX_PLAY(0xC9B1AD37u, 0);
         else N::GRAPHICS::ANIMPOSTFX_STOP(0xC9B1AD37u);
         g_prevFocusFx = s.focusScreenFx;
     }
@@ -3460,21 +3553,21 @@ void tickFeatures() {
         else { N::GRAPHICS::SET_TIMECYCLE_MODIFIER(data::kFpsClarityPresets[idx].hash); N::GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(1.0f); }
         g_prevFpsPresetIdx = idx;
     }
-    if (s.autoClearScreenGrade && s.fpsClarityPresetIdx == 0) {
+    if (FG_SCOPE(s.autoClearScreenGrade); s.autoClearScreenGrade && s.fpsClarityPresetIdx == 0) {
         if (N::GRAPHICS::GET_TIMECYCLE_MODIFIER_INDEX() >= 0) N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
     }
-    if (s.forceFirstPerson || g_prevForceFirstPerson) {
+    if (FG_SCOPE(s.forceFirstPerson); s.forceFirstPerson || g_prevForceFirstPerson) {
         N::CAMERA::SET_FIRST_PERSON_VIEW(s.forceFirstPerson);
         g_prevForceFirstPerson = s.forceFirstPerson;
     }
     if (s.followCamDistIdx > 0) N::CAMERA::SET_FOLLOW_CAM_DISTANCE(s.followCamDistIdx - 1);
-    if (s.noCameraShake) N::CAMERA::STOP_GAMEPLAY_CAM_SHAKING(true);
-    if (s.hardLockFollowDist && s.followCamDistIdx > 0) N::CAMERA::_FORCE_FOLLOW_CAM_DISTANCE_OVERRIDE(s.followCamDistIdx - 1);
+    if (FG_SCOPE(s.noCameraShake); s.noCameraShake) N::CAMERA::STOP_GAMEPLAY_CAM_SHAKING(true);
+    if (FG_SCOPE(s.hardLockFollowDist); s.hardLockFollowDist && s.followCamDistIdx > 0) N::CAMERA::_FORCE_FOLLOW_CAM_DISTANCE_OVERRIDE(s.followCamDistIdx - 1);
     if (s.gameplayCamRigIdx == 1) N::CAMERA::_SET_GAMEPLAY_CAM_RELATIVE_HEADING_AND_PITCH(std::fmod(g_simTime * 45.0f, 360.0f), -12.0f, 0.25f);
     else if (s.gameplayCamRigIdx == 2) N::CAMERA::_SET_GAMEPLAY_CAM_RELATIVE_HEADING_AND_PITCH(180.0f, 0.0f, 0.5f);
     else if (s.gameplayCamRigIdx == 3) N::CAMERA::_SET_GAMEPLAY_CAM_RELATIVE_HEADING_AND_PITCH(0.0f, -82.0f, 0.5f);
 
-    if (s.ghostHighway) { N::WORLD::DISABLE_AMBIENT_ROAD_POPULATION(true, true); g_prevGhostHw = true; }
+    if (FG_SCOPE(s.ghostHighway); s.ghostHighway) { N::WORLD::DISABLE_AMBIENT_ROAD_POPULATION(true, true); g_prevGhostHw = true; }
     else if (g_prevGhostHw) { N::WORLD::ENABLE_AMBIENT_ROAD_POPULATION(); g_prevGhostHw = false; }
     if (std::fabs(s.pedDensity - 1.0f) > 0.01f) N::WORLD::SET_PED_DENSITY_MULTIPLIER(s.pedDensity);
     if (std::fabs(s.trafficDensity - 1.0f) > 0.01f) N::WORLD::SET_VEHICLE_DENSITY_MULTIPLIER(s.trafficDensity);
@@ -3487,7 +3580,7 @@ void tickFeatures() {
 
     // ---- 6. WEATHER, CLOCK & RADIO ----
     // Safe zero-fault clock freeze (avoids broken 0x6D40C881B2E5A6F3 PAUSE_CLOCK fault in ScriptHookVI v1.0)
-    if (s.freezeClock) {
+    if (FG_SCOPE(s.freezeClock); s.freezeClock) {
         if (!g_prevFreezeClock) {
             g_frozenClockH = N::CLOCK::GET_CLOCK_HOURS();
             g_frozenClockM = N::CLOCK::GET_CLOCK_MINUTES();
@@ -3500,24 +3593,24 @@ void tickFeatures() {
     }
     g_prevFreezeClock = s.freezeClock;
 
-    if (s.syncSystemClock) { SYSTEMTIME st{}; GetLocalTime(&st); N::CLOCK::SET_CLOCK_TIME(st.wHour, st.wMinute, st.wSecond); }
+    if (FG_SCOPE(s.syncSystemClock); s.syncSystemClock) { SYSTEMTIME st{}; GetLocalTime(&st); N::CLOCK::SET_CLOCK_TIME(st.wHour, st.wMinute, st.wSecond); }
     if (s.clockSpeedIdx != g_prevClockSpeedIdx) {
         static constexpr int kClockMs[6] = { 60000, 15000, 5000, 1000, 200, 33 };
         N::CLOCK::SET_MILLISECONDS_PER_GAME_MINUTE(kClockMs[std::clamp(s.clockSpeedIdx, 0, 5)]);
         g_prevClockSpeedIdx = s.clockSpeedIdx;
     }
-    if (s.lockWeather != g_prevLockWeather) { N::WEATHER::SET_WEATHER_LOCK(s.lockWeather); g_prevLockWeather = s.lockWeather; }
+    if (FG_SCOPE(s.lockWeather); s.lockWeather != g_prevLockWeather) { N::WEATHER::SET_WEATHER_LOCK(s.lockWeather); g_prevLockWeather = s.lockWeather; }
     if (s.windSpeed >= 0.0f) N::WEATHER::SET_WIND_SPEED(s.windSpeed);
     if (s.rainIntensity >= 0.0f) N::WEATHER::SET_RAIN(s.rainIntensity);
     if (s.roadWetness >= 0.0f) N::WEATHER::SET_ROAD_WETNESS(s.roadWetness);
     if (s.puddleLevel >= 0.0f) N::WEATHER::SET_PUDDLES(s.puddleLevel);
-    if (s.calmOcean) N::WEATHER::SET_WATER_CALM_ZONE_ENTITY(player);
+    if (FG_SCOPE(s.calmOcean); s.calmOcean) N::WEATHER::SET_WATER_CALM_ZONE_ENTITY(player);
     if (std::fabs(s.waveCalmDecay - 1.0f) > 0.05f) N::WEATHER::SET_OCEAN_WAVE_CALM_SCALER(s.waveCalmDecay);
 
-    if (s.mobileRadio != g_prevMobileRadio) {
+    if (FG_SCOPE(s.mobileRadio); s.mobileRadio != g_prevMobileRadio) {
         g_prevMobileRadio = s.mobileRadio;
         g_mobileRadioWatchdog = 0;
-        if (s.mobileRadio) {
+        if (FG_SCOPE(s.mobileRadio); s.mobileRadio) {
             // Always tune explicitly to selected station on foot so Mobile Radio starts playing immediately!
             tuneRadioFully(s, player, veh, inVeh, inVeh ? resolveActiveStationHash(s) : selectedRadioHash(s));
         } else {
@@ -3526,7 +3619,7 @@ void tickFeatures() {
             N::AUDIO::SET_PED_MOBILE_RADIO(player, false);
             if (!inVeh) N::AUDIO::TURN_ENTITY_RADIO_OFF(player, true);
         }
-    } else if (s.mobileRadio && !inVeh) {
+    } else if (FG_SCOPE(s.mobileRadio); s.mobileRadio && !inVeh) {
         if (g_prevInVehForRadio) {
             // Exited vehicle while Mobile Radio is ON -> immediately re-attach entity radio to player ped!
             tuneRadioFully(s, player, veh, false, selectedRadioHash(s));
@@ -3550,15 +3643,15 @@ void tickFeatures() {
         tuneRadioFully(s, player, veh, inVeh, r.hash);
         pushToast(std::string("Tuned: ") + r.displayName);
     }
-    if (s.mutePoliceScanner != g_prevMutePoliceScanner) { N::AUDIO::SET_POLICE_SCANNER_ENABLED(!s.mutePoliceScanner); g_prevMutePoliceScanner = s.mutePoliceScanner; }
-    if (s.persistentCarConv != g_prevPersistentCarConv) { N::AUDIO::SET_VEHICLE_CONVERSATIONS_PERSIST(s.persistentCarConv); g_prevPersistentCarConv = s.persistentCarConv; }
+    if (FG_SCOPE(s.mutePoliceScanner); s.mutePoliceScanner != g_prevMutePoliceScanner) { N::AUDIO::SET_POLICE_SCANNER_ENABLED(!s.mutePoliceScanner); g_prevMutePoliceScanner = s.mutePoliceScanner; }
+    if (FG_SCOPE(s.persistentCarConv); s.persistentCarConv != g_prevPersistentCarConv) { N::AUDIO::SET_VEHICLE_CONVERSATIONS_PERSIST(s.persistentCarConv); g_prevPersistentCarConv = s.persistentCarConv; }
 
     // ---- 7. HUD / SETTINGS NATIVES ----
-    if (s.minimapZoomOverride != g_prevMinimapZoom) { N::MAP::_SET_MINIMAP_ZOOM_OVERRIDE(s.minimapZoomOverride); g_prevMinimapZoom = s.minimapZoomOverride; }
-    if (s.hideAltimeter != g_prevHideAltimeter) { N::MAP::_SET_MINIMAP_ALTIMETER_HIDE(s.hideAltimeter); g_prevHideAltimeter = s.hideAltimeter; }
+    if (FG_SCOPE(s.minimapZoomOverride); s.minimapZoomOverride != g_prevMinimapZoom) { N::MAP::_SET_MINIMAP_ZOOM_OVERRIDE(s.minimapZoomOverride); g_prevMinimapZoom = s.minimapZoomOverride; }
+    if (FG_SCOPE(s.hideAltimeter); s.hideAltimeter != g_prevHideAltimeter) { N::MAP::_SET_MINIMAP_ALTIMETER_HIDE(s.hideAltimeter); g_prevHideAltimeter = s.hideAltimeter; }
     if (!s.gfxHideHud && s.hideInfoCards != g_prevHideInfoCards) { N::HUD::_SET_SHOW_INFO_CARD(0, !s.hideInfoCards); g_prevHideInfoCards = s.hideInfoCards; }
     if (!s.gfxHideHud && s.movieSubtitles != g_prevMovieSubtitles) { N::HUD::ENABLE_MOVIE_SUBTITLES(s.movieSubtitles); g_prevMovieSubtitles = s.movieSubtitles; }
-    if (s.autoClearSpinner && N::HUD::BUSYSPINNER_IS_ON()) N::GRAPHICS::BUSYSPINNER_OFF();
+    if (FG_SCOPE(s.autoClearSpinner); s.autoClearSpinner && N::HUD::BUSYSPINNER_IS_ON()) N::GRAPHICS::BUSYSPINNER_OFF();
 
     // ---- 8. BUILD THREAD-SAFE HUD SNAPSHOT, ESP & TACTICAL RADAR ----
     static HudSnapshot snap;
@@ -3627,11 +3720,40 @@ void tickFeatures() {
     const float prevDragYaw   = s.sceneDragRotYaw;
     const bool hadSceneDrag   = (std::fabs(prevDragDX) > 0.0001f || std::fabs(prevDragDY) > 0.0001f ||
                                  std::fabs(prevDragDZ) > 0.0001f || std::fabs(prevDragYaw) > 0.001f);
+    // Cinematic Sequencer (BETA) runs in its own Crash Shield slot BEFORE the scene tick, so the studio camera /
+    // Details sliders pick up what it changed this frame. If the slot faults or gets quarantined, the script
+    // camera is released in a separate guarded call so the game never stays stuck looking through it.
+    {
+        static bool s_seqReleased = false;
+        if (!shades::engine::crash_shield::isQuarantined(CS::Sequencer)) {
+            s_seqReleased = false;
+            shades::sequencer::TickCtx sctx;
+            sctx.dt = 0.0f;
+            sctx.studioCam = s.sceneStudioCam;
+            sctx.menuOpen = g_menuOpen.load();
+            sctx.enabled = s.sceneStudioCam || s.sceneWorkspaceOpen;
+            const bool ok = shades::engine::crash_shield::runSlot(CS::Sequencer, [&]() { shades::sequencer::tick(sctx); });
+            if (!ok) shades::engine::crash_shield::runSlot(CS::CoreTick, []() { shades::sequencer::emergencyRelease(); });
+        } else if (!s_seqReleased) {
+            s_seqReleased = true;
+            shades::engine::crash_shield::runSlot(CS::CoreTick, []() { shades::sequencer::emergencyRelease(); });
+        }
+    }
     shades::engine::crash_shield::runSlot(CS::SceneCreator, [&]() {
         scene_creator::tick(s, snap, player, veh, pPos, pHeadDeg);
     });
     // Live Current-Vehicle Native Resizer (works anytime outside Scene Studio!)
     static float s_prevLiveVehScale = 1.0f;
+    static Vehicle s_liveScaledVeh{};
+    // Crash fix: a ped climbing into a vehicle whose matrix still carries a non-unit scale kills a game
+    // worker thread. When you leave (or switch) the resized vehicle, put it back to 1.0 so nobody can
+    // enter a scaled car afterwards.
+    if (s_liveScaledVeh.valid() && (!inVeh || !(veh == s_liveScaledVeh))) {
+        if (N::ENTITY::DOES_ENTITY_EXIST(s_liveScaledVeh))
+            shades::engine::rage::setEntityScaleNative(s_liveScaledVeh, 1.0f, 1.0f, false);
+        s_liveScaledVeh = Vehicle{};
+        s_prevLiveVehScale = 1.0f;
+    }
     if (inVeh && veh.valid()) {
         bool wantScaled = (std::fabs(s.liveVehScale - 1.0f) > 0.01f);
         if (wantScaled || std::fabs(s_prevLiveVehScale - 1.0f) > 0.01f) {
@@ -3641,6 +3763,7 @@ void tickFeatures() {
                 shades::engine::rage::setEntityScaleNative(veh, s.liveVehScale, s.liveVehScale, false);
             }
             s_prevLiveVehScale = s.liveVehScale;
+            s_liveScaledVeh = wantScaled ? veh : Vehicle{};
         }
     }
     const bool sceneMutated = (s.sceneSelectedIdx != prevSelIdx) ||
@@ -3697,7 +3820,7 @@ void tickFeatures() {
             g_bodyLastPedLo = player.lo;
             if (!g_bodySynced) {
                 g_bodySynced = true;
-                if (s.bodyStatsLoadedFromIni && s.bodyAutoLockSave) {
+                if (FG_SCOPE(s.bodyStatsLoadedFromIni); s.bodyStatsLoadedFromIni && s.bodyAutoLockSave) {
                     applyBodyAndRelationshipNow(player, s, true, true);
                 } else {
                     int m  = N::PED::GET_ATTRIBUTE_RANK(player, 29);
@@ -3719,7 +3842,7 @@ void tickFeatures() {
                 g_prevBodyStamina = s.bodyStaminaStatSave;
                 g_prevRelLevel = s.relLevelSave;
                 g_prevRelScore = s.relScoreSave;
-            } else if (s.bodyAutoLockSave) {
+            } else if (FG_SCOPE(s.bodyAutoLockSave); s.bodyAutoLockSave) {
                 applyBodyAndRelationshipNow(player, s, true, true);
             }
             refreshBodyStatsReadout(player);
@@ -3750,7 +3873,7 @@ void tickFeatures() {
 
         // Periodic Auto-Lock re-assertion every ~1.5s — ONLY re-apply body stats if drifted;
         // NEVER re-call SET_RELATIONSHIP_* in the loop (that spams GTA VI's Lucia/Jason meter HUD)!
-        if (s.bodyAutoLockSave && isProtagonistPed(player) && ++g_bodyRelLockTick >= 90) {
+        if (FG_SCOPE(s.bodyAutoLockSave); s.bodyAutoLockSave && isProtagonistPed(player) && ++g_bodyRelLockTick >= 90) {
             g_bodyRelLockTick = 0;
             bool drifted = (N::PED::GET_ATTRIBUTE_RANK(player, 29) != std::clamp(s.bodyMuscleSave, 0, 100)) ||
                            (N::PED::GET_ATTRIBUTE_RANK(player, 14) != std::clamp(s.bodyWeightSave, 0, 100)) ||
@@ -3808,6 +3931,9 @@ void tickFeatures() {
     shades::engine::crash_shield::runSlot(CS::VehCustomsV2, [&]() {
         vehicle_customs_v2::tick(s, veh, inVeh, ft);
     });
+    // rage.tools extras (buffs, stealth, grooming, vehicle hardening, crowd mood, snow, Map Pins).
+    // Runs after esp_hud rebuilt the snapshot so the pin beacons survive; each option is FG_SCOPE-guarded.
+    rage_extras::tick(s, snap, player, veh, inVeh, pPos);
 
     // ---- Zero-Lag Session Telemetry, 1 Hz Mission Script Watcher & F10 Bug-Mark ----
     shades::engine::crash_shield::runSlot(CS::Telemetry, [&]() {
@@ -3827,6 +3953,7 @@ void tickFeatures() {
         // Only sync action-mutated fields when an action actually ran (prevents slow ticks from overwriting UI toggle clicks!)
         if (hasActions) {
             g_state.savedSlots = s.savedSlots;
+            g_state.rxMapPins = s.rxMapPins;
             g_state.wantedLevel = s.wantedLevel;
             g_state.clockHour = s.clockHour;
             g_state.clockMinute = s.clockMinute;
@@ -3893,6 +4020,19 @@ void tickFeatures() {
             g_state.sceneEditFxPresetIdx = s.sceneEditFxPresetIdx;
             g_state.sceneEditFxScale = s.sceneEditFxScale;
             g_state.sceneEditFxPulse = s.sceneEditFxPulse;
+            g_state.sceneEditFxType = s.sceneEditFxType;
+            g_state.sceneEditFxR = s.sceneEditFxR;
+            g_state.sceneEditFxG = s.sceneEditFxG;
+            g_state.sceneEditFxB = s.sceneEditFxB;
+            g_state.sceneEditFxRange = s.sceneEditFxRange;
+            g_state.sceneEditFxIntensity = s.sceneEditFxIntensity;
+            g_state.sceneEditFxExtX = s.sceneEditFxExtX;
+            g_state.sceneEditFxExtY = s.sceneEditFxExtY;
+            g_state.sceneEditFxExtZ = s.sceneEditFxExtZ;
+            g_state.sceneEditFxFeather = s.sceneEditFxFeather;
+            g_state.sceneEditFxStrength = s.sceneEditFxStrength;
+            g_state.sceneEditFxTcIdx = s.sceneEditFxTcIdx;
+            g_state.sceneEditFxFogIdx = s.sceneEditFxFogIdx;
             g_state.sceneActorKitIdx = s.sceneActorKitIdx;
             g_state.sceneActorAnimIdx = s.sceneActorAnimIdx;
             g_state.sceneActorFactionIdx = s.sceneActorFactionIdx;
@@ -3940,6 +4080,7 @@ void tickFeatures() {
             fresh.expActiveHud = g_state.expActiveHud;
             fresh.expSpring = g_state.expSpring;
             fresh.expCompact = g_state.expCompact;
+            fresh.menuAdvancedMode = g_state.menuAdvancedMode;
             fresh.lockControlsOpen = g_state.lockControlsOpen;
             fresh.controllerOpenCombo = g_state.controllerOpenCombo;
             fresh.controllerMenuNav = g_state.controllerMenuNav;
@@ -3958,6 +4099,9 @@ void tickFeatures() {
             fresh.bodyAutoLockSave = false;
             fresh.bodyStatsLoadedFromIni = g_state.bodyStatsLoadedFromIni;
             fresh.savedSlots = g_state.savedSlots;
+            fresh.rxMapPins = g_state.rxMapPins;
+            fresh.rxPinIdx = g_state.rxPinIdx;
+            fresh.rxPinBeacons = g_state.rxPinBeacons;
             g_state = fresh;
         }
         if (g_syncChaosReset) {
@@ -3998,6 +4142,9 @@ void shutdownRestore() {
     // Always join background loader threads FIRST so FreeLibrary never unmaps live thread code!
     catalog::shutdown();
     sdata::shutdown();
+    shades::animlib::shutdown();
+    shades::ui::preview::shutdown();
+    shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::CoreTick, []() { shades::sequencer::shutdown(); });
     zombie_chaos::shutdown();
     telemetry::shutdown();
     meta_tuning::shutdown();
@@ -4010,6 +4157,7 @@ void shutdownRestore() {
     charswap_econ::shutdown();
     spawner::shutdown();
     ptfx_spooner::shutdown();
+    rage_extras::shutdownRestore(N::PLAYER::PLAYER_PED_ID());
     shviClearAllControlLocks();
     if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }
     if (g_navBlockId != 0) { N::WORLD::REMOVE_NAVMESH_BLOCKING_OBJECT(&g_navBlockId); g_navBlockId = 0; }

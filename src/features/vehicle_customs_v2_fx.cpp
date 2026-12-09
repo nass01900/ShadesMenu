@@ -1,4 +1,5 @@
 #include "features/vehicle_customs_v2_fx.h"
+#include "engine/feature_guard.h"
 #include "engine/rage_engine.h"
 #include "natives.h"
 
@@ -97,27 +98,27 @@ void tick(ShadesState& s, Vehicle veh, bool inVeh, float ft) {
     if (!curVeh) return;
 
     // 30 Hz smooth direct shader Rainbow Paint & Rainbow Neon
-    if (s.v2VehRainbowDirect || s.v2VehRainbowSec || s.v2VehRainbowNeon) {
+    if (FG_SCOPE(s.v2VehRainbowDirect); s.v2VehRainbowDirect || s.v2VehRainbowSec || s.v2VehRainbowNeon) {
         g_rainbowAccum += ft;
         if (g_rainbowAccum >= 0.033f) {
             g_hue = std::fmod(g_hue + g_rainbowAccum * 0.22f * std::max(0.2f, s.vehRainbowSpeed), 1.0f);
             g_rainbowAccum = 0.0f;
             uint8_t r = 0, g = 0, b = 0;
             hsvToRgb(g_hue, r, g, b);
-            if (s.v2VehRainbowDirect) R::vehSetPrimaryRgb(curVeh, r, g, b);
-            if (s.v2VehRainbowSec) {
+            if (FG_SCOPE(s.v2VehRainbowDirect); s.v2VehRainbowDirect) R::vehSetPrimaryRgb(curVeh, r, g, b);
+            if (FG_SCOPE(s.v2VehRainbowSec); s.v2VehRainbowSec) {
                 uint8_t r2 = 0, g2 = 0, b2 = 0;
                 hsvToRgb(g_hue + 0.5f, r2, g2, b2);
                 R::vehSetSecondaryRgb(curVeh, r2, g2, b2);
             }
-            if (s.v2VehRainbowNeon) {
+            if (FG_SCOPE(s.v2VehRainbowNeon); s.v2VehRainbowNeon) {
                 R::vehSetNeonRgb(curVeh, r, g, b);
             }
         }
     }
 
     // Apply per-channel neon toggle changes immediately
-    if (s.v2NeonLeft != g_prevNeonL || s.v2NeonRight != g_prevNeonR ||
+    if (FG_SCOPE(s.v2NeonLeft); s.v2NeonLeft != g_prevNeonL || s.v2NeonRight != g_prevNeonR ||
         s.v2NeonFront != g_prevNeonF || s.v2NeonBack != g_prevNeonB)
     {
         g_prevNeonL = s.v2NeonLeft; g_prevNeonR = s.v2NeonRight;
@@ -129,9 +130,9 @@ void tick(ShadesState& s, Vehicle veh, bool inVeh, float ft) {
     // Periodic maintenance (every ~30 ticks): Direct Infinite Fuel, Auto-Disable Tracker, Auto-Unlock Exclusive
     if (++g_maintTick >= 30) {
         g_maintTick = 0;
-        if (s.vehInfFuel)            R::vehRefillAllFuel(curVeh);
-        if (s.v2AutoDisableTracker)  R::vehDisableTracker(curVeh);
-        if (s.v2AutoUnlockExclusive) {
+        if (FG_SCOPE(s.vehInfFuel); s.vehInfFuel)            R::vehRefillAllFuel(curVeh);
+        if (FG_SCOPE(s.v2AutoDisableTracker); s.v2AutoDisableTracker)  R::vehDisableTracker(curVeh);
+        if (FG_SCOPE(s.v2AutoUnlockExclusive); s.v2AutoUnlockExclusive) {
             R::vehClearExclusiveDrivers(curVeh);
             R::vehSetDoorsLockedDirect(curVeh, 1u);
         }

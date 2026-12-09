@@ -1,9 +1,11 @@
-# SHADES MENU v2.0
+# SHADES MENU v2.5
 
 **An all-in-one GTA VI mod menu, live engine tuner, and UE5-style Scene Creator Studio — powered by ScriptHookVI & DirectRAGE.**
 
 > [!WARNING]
 > **Early Build Disclaimer:** ShadesMenu is currently in a **very early build**. With the sheer number of options packed into the menu, some features may not work as intended or may behave unexpectedly. A lot of systems are actively being worked on for upcoming hotfixes as we speak—especially upgrading and polishing the **Scene Creator Studio** to make it even better. That said, there are already **way more than enough working features** here to completely break the game, mess around, and have a blast!
+
+> **New in v2.5.0:** Cinematic Sequencer, Simple/Advanced mode, Feature Guard crash isolation, Encounters & Side Content launcher, Map Pins, Water FX kit, sharper asset previews and 25+ new rage.tools options. See [CHANGELOG.md](CHANGELOG.md).
 
 > **One-click download, extract & play.** Every release ships as a single all-in-one `.zip` bundled with ScriptHookVI, the compiled `ShadesMenu.asi`, external catalogs, 26k+ object/MLO data packs, and sample macros.
 
@@ -84,7 +86,7 @@ Requires **Visual Studio 2022 Build Tools** (x64 MSVC) and the **ScriptHookVI SD
 Builds a single ready-to-launch `release\ShadesMenu-<version>.zip` containing ScriptHookVI, `ShadesMenu.asi`, `ShadesCatalog.json`, `ShadesData\*.spack`, `ShadesScripts\*.ms`, and `INSTALL.txt`:
 
 ```powershell
-.\package_release.ps1 -Version v2.0.1
+.\package_release.ps1 -Version v2.5.0
 ```
 
 ### Optional Data & Audio Tools

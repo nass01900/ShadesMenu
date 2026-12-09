@@ -1,4 +1,5 @@
 #include "features/ptfx_spooner_fx.h"
+#include "engine/feature_guard.h"
 #include "engine/math_utils.h"
 #include "engine/world_pools.h"
 #include "natives.h"
@@ -123,7 +124,7 @@ static int resolveBoneIdx(Entity ent, uint32_t primaryHash, uint32_t fallbackHas
 static void resolveActiveColor(const ShadesState& s, bool nativeHasCol, float nr, float ng, float nb,
                                bool& outHasCol, float& outR, float& outG, float& outB)
 {
-    if (s.ptfxRainbowMode) {
+    if (FG_SCOPE(s.ptfxRainbowMode); s.ptfxRainbowMode) {
         hsvToRgb(g_ptfxSimTime * 0.25f * std::clamp(s.ptfxMotionSpeed, 0.5f, 8.0f), 0.95f, 1.0f, outR, outG, outB);
         outHasCol = true;
         return;
@@ -533,7 +534,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     // 1. Looped Body Aura (33 verified styles)
     constexpr int kLoopCount = (int)(sizeof(data::kPtfxLoopPresets) / sizeof(data::kPtfxLoopPresets[0]));
     int loopIdx = std::clamp(s.ptfxLoopPresetIdx, 0, kLoopCount - 1);
-    if (s.ptfxBodyAura) {
+    if (FG_SCOPE(s.ptfxBodyAura); s.ptfxBodyAura) {
         if (!g_prevBodyAura || loopIdx != g_prevBodyPreset || countGroup(1) == 0) {
             stopPtfxGroup(1);
             const auto& lp = data::kPtfxLoopPresets[loopIdx];
@@ -550,7 +551,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     g_prevBodyAura = s.ptfxBodyAura;
 
     // 2. Vehicle Wheel Trails
-    if (s.ptfxWheelTrails && veh.valid() && N::ENTITY::DOES_ENTITY_EXIST(veh)) {
+    if (FG_SCOPE(s.ptfxWheelTrails); s.ptfxWheelTrails && veh.valid() && N::ENTITY::DOES_ENTITY_EXIST(veh)) {
         if (!g_prevWheelTrails || loopIdx != g_prevWheelPreset || veh != g_prevWheelVeh || countGroup(2) == 0) {
             stopPtfxGroup(2);
             const auto& lp = data::kPtfxLoopPresets[loopIdx];
@@ -570,7 +571,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     // 3. Ghost Rider 2.0 (any of 33 loop styles + 4 bone coverage modes + optional Scorch Trail + fireproof!)
     const int ghostStyleIdx = std::clamp(s.ptfxGhostStyleIdx, 0, kLoopCount - 1);
     const int ghostBoneMode = std::clamp(s.ptfxGhostBoneModeIdx, 0, 3);
-    if (s.ptfxGhostRider) {
+    if (FG_SCOPE(s.ptfxGhostRider); s.ptfxGhostRider) {
         const auto& gp = data::kPtfxLoopPresets[ghostStyleIdx];
         if (!g_ghostAppliedFireProof) {
             N::ENTITY::SET_ENTITY_PROOFS(playerPed, 0x2, true); // fire-proof bit
@@ -617,7 +618,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
 
         // Optional Ghost Rider Scorch Trail (drops blazing bursts behind footsteps/wheels when moving!)
-        if (s.ptfxGhostScorchTrail) {
+        if (FG_SCOPE(s.ptfxGhostScorchTrail); s.ptfxGhostScorchTrail) {
             Entity mover = (veh.valid() && N::ENTITY::DOES_ENTITY_EXIST(veh)) ? Entity(veh) : Entity(playerPed);
             Vec3 vel = N::ENTITY::GET_ENTITY_VELOCITY(mover);
             float spd = std::sqrt(vel.x * vel.x + vel.y * vel.y);
@@ -646,7 +647,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     // 4. Bullet-Impact PTFX (Multi-Frame Async LOS Probe Queue — 100% Fixed!)
     pollBulletImpactProbes();
     if (g_impactCooldown > 0) --g_impactCooldown;
-    if (s.ptfxImpactEnabled) {
+    if (FG_SCOPE(s.ptfxImpactEnabled); s.ptfxImpactEnabled) {
         constexpr int kImpCount = (int)(sizeof(data::kPtfxImpactPresets) / sizeof(data::kPtfxImpactPresets[0]));
         const auto& imp = data::kPtfxImpactPresets[std::clamp(s.ptfxImpactPresetIdx, 0, kImpCount - 1)];
         ensurePtfxLoaded(imp.assetHash);
@@ -685,7 +686,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     snap.activePtfxCount = (int)g_activePtfx.size();
 
     // 6. Auto-Unlock Nearby Doors
-    if (s.autoUnlockDoors) {
+    if (FG_SCOPE(s.autoUnlockDoors); s.autoUnlockDoors) {
         if (++g_doorScanTick >= 20) {
             g_doorScanTick = 0;
             unlockNearbyDoors(pPos, 16.0f);

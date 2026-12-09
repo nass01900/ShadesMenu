@@ -26,16 +26,24 @@ $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
 
+# Keep log action names in sync with the ActionId enum (committed .inc is used if Python is missing)
+$py = Get-Command python -ErrorAction SilentlyContinue
+if ($py) {
+    & $py.Source (Join-Path $root "tools\gen_action_names.py")
+    if ($LASTEXITCODE -ne 0) { throw "gen_action_names.py failed" }
+}
+
 $sources = Get-ChildItem -Path (Join-Path $root "src") -Recurse -Filter "*.cpp" |
     Sort-Object FullName |
     ForEach-Object { "`"$($_.FullName)`"" }
 
-$optFlag = if ($DebugBuild) { "/Od /Zi /D_DEBUG" } else { "/O2 /DNDEBUG" }
+# /Z7 = debug info stored in each .obj (no mspdbsrv.exe helper process, which antivirus can block and hang cl.exe)
+$optFlag = if ($DebugBuild) { "/Od /Z7 /D_DEBUG" } else { "/O2 /Z7 /DNDEBUG" }
 $stagedAsi = Join-Path $buildDir "ShadesMenu.asi"
 $outAsi = Join-Path $outDir "ShadesMenu.asi"
 $libPath = Join-Path $sdkDir "ScriptHookVI.lib"
 
-$cmd = "`"$vcvars`" >nul && cl.exe /nologo /std:c++20 /utf-8 /EHa /W3 /MD /LD $optFlag /I`"$sdkDir`" /I`"$(Join-Path $root 'src')`" /Fo`"$buildDir\\`" /Fe`"$stagedAsi`" $($sources -join ' ') `"$libPath`" user32.lib winmm.lib"
+$cmd = "`"$vcvars`" >nul && cl.exe /nologo /std:c++20 /utf-8 /EHa /W3 /MD /LD $optFlag /I`"$sdkDir`" /I`"$(Join-Path $root 'src')`" /Fo`"$buildDir\\`" /Fe`"$stagedAsi`" $($sources -join ' ') `"$libPath`" user32.lib winmm.lib /link /DEBUG /OPT:REF /OPT:ICF /PDB:`"$buildDir\ShadesMenu.pdb`" /MAP:`"$buildDir\ShadesMenu.map`""
 
 Write-Host "Building ShadesMenu.asi (x64)..." -ForegroundColor Cyan
 cmd.exe /c $cmd

@@ -41,6 +41,11 @@ namespace hash {
     inline constexpr uint64_t SET_PARTICLE_FX_LOOPED_COLOUR               = 0x9E39EF33DC678603ULL;
     inline constexpr uint64_t STOP_PARTICLE_FX_LOOPED                     = 0xF774ECC4DD68F0C5ULL;
     inline constexpr uint64_t REMOVE_PARTICLE_FX                          = 0x863676D6BA6A670AULL;
+    // Scene FX Volumes (BETA) — rage.tools vi-natives: looped-at-coord is medium confidence (same 11-cell layout as
+    // the proven NON_LOOPED_AT_COORD), alpha / far clip / stop(handle, BOOL) are corroborated.
+    inline constexpr uint64_t START_PTFX_LOOPED_AT_COORD                  = 0x98DF1D7AC33CD18CULL;
+    inline constexpr uint64_t SET_PARTICLE_FX_LOOPED_ALPHA                = 0xDCB08FAB77879189ULL;
+    inline constexpr uint64_t SET_PARTICLE_FX_LOOPED_FAR_CLIP_DIST        = 0x25F5285564FB2B8EULL;
 
     // Entity / Vehicle / Spooner / Scene Studio Asset Inspector helpers (verified from GTA6.dll / handlers.tsv)
     inline constexpr uint64_t GET_VEHICLE_PED_IS_IN                       = 0x27C85A0306D96E51ULL;
@@ -175,6 +180,36 @@ inline void stopParticleFxLooped(int handle) noexcept {
     shades::engine::ScriptCtxGuard ctx;
     if (!ctx.active()) return;
     shvi::invoke<void>(hash::STOP_PARTICLE_FX_LOOPED, handle);
+}
+
+// Looped effect anchored in the world (fog volumes). Returns the looped handle, or <= 0 on failure.
+inline int startParticleFxLoopedAtCoord(uint32_t effectHash, shvi::Vec3 pos, shvi::Vec3 rot, float scale) noexcept {
+    if (effectHash == 0 || !shviIsNativeAvailable(hash::START_PTFX_LOOPED_AT_COORD)) return -1;
+    shades::engine::ScriptCtxGuard ctx;
+    if (!ctx.active()) return -1;
+    return shvi::invoke<int>(hash::START_PTFX_LOOPED_AT_COORD, effectHash, pos, rot, scale, false, false, false, false, 0);
+}
+
+// STOP_PARTICLE_FX_LOOPED with its second (BOOL) argument passed explicitly.
+inline void stopParticleFxLoopedEx(int handle, bool p1 = false) noexcept {
+    if (handle <= 0 || !shviIsNativeAvailable(hash::STOP_PARTICLE_FX_LOOPED)) return;
+    shades::engine::ScriptCtxGuard ctx;
+    if (!ctx.active()) return;
+    shvi::invoke<void>(hash::STOP_PARTICLE_FX_LOOPED, handle, p1);
+}
+
+inline void setParticleFxLoopedAlpha(int handle, float alpha) noexcept {
+    if (handle <= 0 || !shviIsNativeAvailable(hash::SET_PARTICLE_FX_LOOPED_ALPHA)) return;
+    shades::engine::ScriptCtxGuard ctx;
+    if (!ctx.active()) return;
+    shvi::invoke<void>(hash::SET_PARTICLE_FX_LOOPED_ALPHA, handle, alpha);
+}
+
+inline void setParticleFxLoopedFarClipDist(int handle, float dist) noexcept {
+    if (handle <= 0 || !shviIsNativeAvailable(hash::SET_PARTICLE_FX_LOOPED_FAR_CLIP_DIST)) return;
+    shades::engine::ScriptCtxGuard ctx;
+    if (!ctx.active()) return;
+    shvi::invoke<void>(hash::SET_PARTICLE_FX_LOOPED_FAR_CLIP_DIST, handle, dist);
 }
 
 inline void removeParticleFx(int handle) noexcept {

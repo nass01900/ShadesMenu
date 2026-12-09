@@ -596,6 +596,14 @@ bool handleAction(ActionId act, const ShadesState& s, Ped playerPed,
     }
 }
 
+bool isScriptRunning(uint32_t scriptHash) {
+    if (scriptHash == 0u) return false;
+    std::unordered_map<uint32_t, uint8_t> cur;
+    readActiveScripts(cur);
+    auto it = cur.find(scriptHash);
+    return it != cur.end() && it->second != 2u;   // 2 = killed (slot not yet recycled)
+}
+
 void shutdown() {
     std::lock_guard<std::mutex> lk(g_logMtx);
     if (g_fp) {

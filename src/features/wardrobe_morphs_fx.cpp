@@ -3,6 +3,7 @@
 #include "engine/rage_engine.h"
 #include "engine/script_ctx.h"
 #include "natives.h"
+#include "engine/native_firewall.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -345,9 +346,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player) {
         shades::engine::ScriptCtxGuard ctx;
         if (ctx.active()) {
             if (N::STREAMING::HAS_ANIM_DICT_LOADED(g_pendingAnimDict)) {
-                if (!g_pendingAnimUpper) N::PED::CLEAR_PED_TASKS(player, false);
+                if (!g_pendingAnimUpper) FW::CLEAR_PED_TASKS(player, false);
                 uint64_t flags = (g_pendingAnimLoop ? 1ULL : 0ULL) | (g_pendingAnimUpper ? 48ULL : 0ULL);
-                N::PED::TASK_PLAY_ANIM(player, g_pendingAnimDict, g_pendingAnimClip, 0.25f, 0.25f, -1, flags, 0.0f, 1.0f);
+                FW::TASK_PLAY_ANIM(player, g_pendingAnimDict, g_pendingAnimClip, 0.25f, 0.25f, -1, flags, 0.0f, 1.0f);
                 if (g_activeAnimDict != 0 && g_activeAnimDict != g_pendingAnimDict) {
                     N::STREAMING::REMOVE_ANIM_DICT(g_activeAnimDict);
                 }
@@ -621,7 +622,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
         }
         case ActionId::V2StopCatalogAnim: {
             g_pendingAnimDict = 0;
-            N::PED::CLEAR_PED_TASKS(player, false);
+            FW::CLEAR_PED_TASKS(player, false);
             if (g_activeAnimDict) {
                 N::STREAMING::REMOVE_ANIM_DICT(g_activeAnimDict);
                 g_activeAnimDict = 0;

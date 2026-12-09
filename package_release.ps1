@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v2.0.1",
+    [string]$Version = "v2.5.0",
     [string]$ScriptHookDir = "",
     [switch]$SkipBuild
 )
@@ -96,6 +96,9 @@ CONTROLS:
   Bookmark / Keybind : F2 (Star) / F3 (Bind Hotkey)
   Panic Reset        : Settings -> Panic Reset All Mods
 "@ | Set-Content (Join-Path $stageDir "INSTALL.txt") -Encoding UTF8
+
+$changelog = Join-Path $root "CHANGELOG.md"
+if (Test-Path $changelog) { Copy-Item $changelog -Destination (Join-Path $stageDir "CHANGELOG.md") -Force }
 
 # 4. Compress into single consumer ZIP (using .NET ZipFile — fast & works in headless/CI shells)
 Add-Type -AssemblyName System.IO.Compression.FileSystem

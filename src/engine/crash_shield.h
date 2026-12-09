@@ -32,6 +32,7 @@ enum class Slot : int {
     MetaTuning,
     VehCustomsV2,
     UiRender,
+    Sequencer,
     Count
 };
 
@@ -46,6 +47,9 @@ void pumpLogsAndHud(HudSnapshot& snap);
 
 // Re-enable all quarantined SEH slots (1-click reset in Settings).
 void resetQuarantine();
+// Clears one slot's fault streak / pause (used after Feature Guard switched off the culprit option).
+void forgiveSlot(Slot slot);
+const char* slotName(int idx);
 
 // Returns true if a slot has been auto-quarantined after repeated faults.
 bool isQuarantined(Slot slot);

@@ -12,6 +12,7 @@ using shvi::Vec3;
 
 constexpr float kPi      = 3.14159265358979323846f;
 constexpr float kDeg2Rad = kPi / 180.0f;
+constexpr float kRad2Deg = 180.0f / kPi;
 
 inline Vec3 vAdd(Vec3 a, Vec3 b)   { return Vec3{ a.x + b.x, a.y + b.y, a.z + b.z, 0.0f }; }
 inline Vec3 vSub(Vec3 a, Vec3 b)   { return Vec3{ a.x - b.x, a.y - b.y, a.z - b.z, 0.0f }; }

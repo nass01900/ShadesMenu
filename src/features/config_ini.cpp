@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -86,6 +87,7 @@ void saveConfigIni(bool showToast) {
       << "expActiveHud=" << (s.expActiveHud ? 1 : 0) << "\n"
       << "expSpring=" << (s.expSpring ? 1 : 0) << "\n"
       << "expCompact=" << (s.expCompact ? 1 : 0) << "\n"
+      << "menuAdvancedMode=" << (s.menuAdvancedMode ? 1 : 0) << "\n"
       << "lockControlsOpen=" << (s.lockControlsOpen ? 1 : 0) << "\n"
       << "controllerMenuNav=" << (s.controllerMenuNav ? 1 : 0) << "\n"
       << "controllerOpenCombo=" << (s.controllerOpenCombo ? 1 : 0) << "\n"
@@ -108,7 +110,19 @@ void saveConfigIni(bool showToast) {
       << "bodyStaminaStatSave=" << s.bodyStaminaStatSave << "\n"
       << "relLevelSave=" << s.relLevelSave << "\n"
       << "relScoreSave=" << s.relScoreSave << "\n"
-      << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n";
+      << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n"
+      << "rxStayCleanDry=" << (s.rxStayCleanDry ? 1 : 0) << "\n"
+      << "rxEngineShield=" << (s.rxEngineShield ? 1 : 0) << "\n"
+      << "rxRigidWheels=" << (s.rxRigidWheels ? 1 : 0) << "\n"
+      << "rxNoWeaponBlock=" << (s.rxNoWeaponBlock ? 1 : 0) << "\n"
+      << "rxPinBeacons=" << (s.rxPinBeacons ? 1 : 0) << "\n"
+      << "rxPinIdx=" << s.rxPinIdx << "\n";
+    for (int i = 0; i < (int)s.rxMapPins.size(); ++i) {
+        if (!s.rxMapPins[i].valid) continue;
+        f << "pin" << i << "X=" << s.rxMapPins[i].x << "\n"
+          << "pin" << i << "Y=" << s.rxMapPins[i].y << "\n"
+          << "pin" << i << "Z=" << s.rxMapPins[i].z << "\n";
+    }
     for (int i = 0; i < (int)s.savedSlots.size(); ++i) {
         f << "slot" << i << "Valid=" << (s.savedSlots[i].valid ? 1 : 0) << "\n"
           << "slot" << i << "X=" << s.savedSlots[i].x << "\n"
@@ -158,6 +172,7 @@ void loadConfigIni() {
         else if (k == "expActiveHud") s.expActiveHud = asBool();
         else if (k == "expSpring") s.expSpring = asBool();
         else if (k == "expCompact") s.expCompact = asBool();
+        else if (k == "menuAdvancedMode") s.menuAdvancedMode = asBool();
         else if (k == "lockControlsOpen") s.lockControlsOpen = asBool();
         else if (k == "controllerMenuNav") s.controllerMenuNav = asBool();
         else if (k == "controllerOpenCombo") s.controllerOpenCombo = asBool();
@@ -181,6 +196,24 @@ void loadConfigIni() {
         else if (k == "relLevelSave") { s.relLevelSave = std::clamp(asInt(), 1, 4); s.bodyStatsLoadedFromIni = true; }
         else if (k == "relScoreSave") { s.relScoreSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
         else if (k == "bodyAutoLockSave") s.bodyAutoLockSave = asBool();
+        else if (k == "rxStayCleanDry") s.rxStayCleanDry = asBool();
+        else if (k == "rxEngineShield") s.rxEngineShield = asBool();
+        else if (k == "rxRigidWheels") s.rxRigidWheels = asBool();
+        else if (k == "rxNoWeaponBlock") s.rxNoWeaponBlock = asBool();
+        else if (k == "rxPinBeacons") s.rxPinBeacons = asBool();
+        else if (k == "rxPinIdx") s.rxPinIdx = std::clamp(asInt(), 0, 7);
+        else if (k.size() == 5 && k.rfind("pin", 0) == 0 && k[3] >= '0' && k[3] <= '7') {
+            // pin<N><X|Y|Z>: a pin is valid once any of its coordinates loads as a finite number
+            const int pi = k[3] - '0';
+            const float fv = asFlt();
+            if (std::isfinite(fv) && std::fabs(fv) < 100000.0f) {
+                if (k[4] == 'X') s.rxMapPins[pi].x = fv;
+                else if (k[4] == 'Y') s.rxMapPins[pi].y = fv;
+                else if (k[4] == 'Z') s.rxMapPins[pi].z = fv;
+                else continue;
+                s.rxMapPins[pi].valid = true;
+            }
+        }
         else if (k.size() >= 6 && k.rfind("slot", 0) == 0 && k[4] >= '0' && k[4] <= '4') {
             int si = k[4] - '0';
             std::string suf = k.substr(5);

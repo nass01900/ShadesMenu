@@ -13,7 +13,7 @@
 
 namespace shades {
 
-inline constexpr const char* kShadesVersion = "2.0.2";
+inline constexpr const char* kShadesVersion = "2.5.0";
 
 enum class ActionId : uint32_t {
     None = 0,
@@ -368,6 +368,8 @@ enum class ActionId : uint32_t {
     V2MissionRestartStage,
     V2MissionRestart,
     V2MissionQuit,
+    WorldScriptLaunch,
+    WorldScriptStop,
     V2WaterPresetNormal,
     V2WaterPresetAnkle,
     V2WaterPresetFlood,
@@ -438,6 +440,12 @@ enum class ActionId : uint32_t {
     SceneSpawnShadesObject,
     SceneSaveJsonProject,
     SceneLoadJsonProject,
+    SceneLoadLastAutosave,
+    SceneAutosaveNow,
+    SceneAnimLibPlay,
+    SceneAnimLibStop,
+    SceneGoToSuggestedInterior,
+    SceneApplyEnvPreset,
     SceneResetScale,
     // Shades Studio 2.2 — Per-Asset Capability Scanner, Safe Inspector & Scenario Compatibility Scanner
     SceneScanSelectedAsset,
@@ -467,6 +475,8 @@ enum class ActionId : uint32_t {
     SceneAnimalPlayVocal,
     SceneActorScanScenarios,
     SceneActorStopScanScenarios,
+    SceneWaterPlace,          // Studio Water FX kit: place the picked water prop / looped water emitter
+    SceneWaterReset,          // Studio Water & Waves: turn the scene sea-level / wave override off
     // Settings & Runtime
     CloseStuckUiApps,
     ClearObjectiveBanner,
@@ -483,6 +493,14 @@ enum class ActionId : uint32_t {
     ClearBookmarks,
     ClearAllKeybinds,
     ReloadAsiPlugins,
+    // rage.tools extras (Map Pins + vehicle)
+    RxPinDropHere,
+    RxPinFromWaypoint,
+    RxPinRoute,
+    RxPinTeleport,
+    RxPinClear,
+    RxPinClearAll,
+    RxSirenChirp,
     UnloadScriptHook
 };
 
@@ -528,6 +546,10 @@ struct SceneFxMarker {
     float dist = 0.0f;
     bool  selected = false;
     char  label[32]{};
+    int   fxType = 0;                 // 0 pyro, 1 light, 2 fog, 3 PP zone (BETA)
+    float col[3]{ 1.0f, 1.0f, 1.0f }; // light color
+    bool  boxValid = false;           // PP zone wire box (all 8 corners on screen)
+    float bx[8]{}, by[8]{};
 };
 
 struct HudSnapshot {
@@ -601,6 +623,10 @@ struct HudSnapshot {
     uint8_t sceneCamBookmarksMask = 0;
     char  sceneName[64] = "Untitled Scene";
     char  sceneSelSummary[80] = "None selected";
+    uint32_t sceneSelHash      = 0;          // model hash of the selected scene item (asset preview)
+    uint32_t sceneDeckHash     = 0;          // model currently picked in the asset deck (asset preview)
+    int      sceneDeckKind     = -1;         // 0=veh 1=npc 2=animal 3=prop
+    char     sceneDeckLabel[64]{};
     bool  sceneReticleValid = false;
     float sceneReticleSX = 0.5f;
     float sceneReticleSY = 0.5f;
@@ -651,6 +677,7 @@ struct HudSnapshot {
     char  v2StatReadout[64]   = "Select a stat";
     char  v2RelReadout[96]    = "Bond: -- | Jason: -- | Lucia: --";
     char  v2MissionStatus[80] = "Active Mission: Free Roam";
+    char  wsStatus[96] = "Pick something to start";
     char  v2MacroStatus[80]   = "Idle (scripts\\ShadesScripts\\*.ms)";
 
     // Shades Studio v2.1 live telemetry (ShadesData + Live Meta Editor + Sequencer)
@@ -685,6 +712,10 @@ struct HudSnapshot {
     // ESP + Radar
     std::vector<EspItem>  espItems;
     std::vector<RadarDot> radarDots;
+
+    // rage.tools extras: Map Pin beacons (kind = slot index, hp = 1 when selected) + selected-pin readout
+    std::vector<EspItem>  rxPinBeacons;
+    char  rxPinInfo[128] = "No pin in this slot yet";
 };
 
 struct ShadesState {
@@ -701,6 +732,7 @@ struct ShadesState {
     bool  expActiveHud = true;
     bool  expSpring = true;
     bool  expCompact = false;
+    bool  menuAdvancedMode = false;   // false = Simple mode (hides expert-only folders/options)
 
     // ---- Player ----
     bool  godMode = false;
@@ -1111,6 +1143,16 @@ struct ShadesState {
     int   sceneEditFxPresetIdx = 0;
     float sceneEditFxScale = 2.0f;
     float sceneEditFxPulse = 0.65f;
+    // Scene FX subtypes (BETA) — Details mirror of the selected FX item (kind 4)
+    int   sceneEditFxType = 0;          // 0 = Pyro, 1 = Point Light, 2 = Fog Volume, 3 = Post-Process Zone (read-only in UI)
+    float sceneEditFxR = 1.0f, sceneEditFxG = 0.85f, sceneEditFxB = 0.65f;
+    float sceneEditFxRange = 8.0f;      // light range (m)
+    float sceneEditFxIntensity = 4.0f;  // light intensity
+    float sceneEditFxExtX = 8.0f, sceneEditFxExtY = 8.0f, sceneEditFxExtZ = 4.0f;   // PP zone half size (m)
+    float sceneEditFxFeather = 3.0f;    // PP zone edge blend (m)
+    float sceneEditFxStrength = 1.0f;   // PP zone strength / fog opacity
+    int   sceneEditFxTcIdx = 0;         // PP zone timecycle (index into the ShadesData timecycle list)
+    int   sceneEditFxFogIdx = 0;        // fog preset
     int   sceneActorKitIdx = 19;       // SWAT Tactical default
     int   sceneActorAnimIdx = 0;
     int   sceneActorFactionIdx = 0;    // 0=Neutral, 1=Player Ally, 2=Faction A, 3=Faction B, 4=Police, 5=Hostile
@@ -1226,6 +1268,8 @@ struct ShadesState {
     // ---- Shades v2.0: Missions (145), Water/Flood, World Density/FOV/LOD, Locations (152) & .ms Macros ----
     int   v2MissionChapIdx = 0;
     int   v2MissionIdx = 0;
+    int   wsCatIdx = 0;          // Encounters & Side Content: category
+    int   wsIdx = 0;             // Encounters & Side Content: entry in that category
     float v2WaterOffset = 0.0f;    // -100..+120 m
     int   v2SeaState = -1;         // -1=default, 0..12
     bool  v2GhostTown = false;
@@ -1307,6 +1351,12 @@ struct ShadesState {
     float sceneEditScaleZ      = 1.0f;    // Height Z scale (0.20x .. 5.00x)
     float liveVehScale         = 1.0f;    // Live current-vehicle resizer outside Scene Studio (0.25x .. 4.00x)
     // Scene Studio Idle Cinematic Cam Prevention + Per-Asset Inspector Properties
+    bool  nativeFirewall       = true;    // Native Firewall: gate risky task/speech natives (defer/block unsafe calls)
+    bool  crashRecovery        = true;    // Last-resort crash recovery: abort a crashing game function instead of dying
+    bool  sceneShowPreview     = true;    // Scene Studio: show the asset picture card (rage.tools renders)
+    bool  sceneAutosave        = true;    // Scene Editor: periodic auto-save + crash backups to ShadesScenes\_autosave
+    int   sceneAutosaveMin     = 3;       // Minutes between auto-saves (1..30)
+    bool  sceneSafeMode        = true;    // Scene Editor: block direct engine-memory writes (resets ON every session)
     bool  sceneDisableIdleCam  = true;    // Blocks GTA VI's automatic AFK/idle cinematic camera while Scene Studio is open!
     bool  sceneEditVisible     = true;
     bool  sceneEditCollision   = true;
@@ -1333,6 +1383,14 @@ struct ShadesState {
     int   sceneAnimalBreedIdx  = 0;       // Index into 261 GTA VI animal species/breeds
     int   sceneAnimalVocalIdx  = 0;       // Index into 7 animal vocalizations
     int   sceneActorScenIdx    = 0;       // Index into actor's scanned/compatible scenarios (or filtered list)
+    int   sceneFxTypeIdx       = 0;        // Content Drawer FX folder: 0 Pyro, 1 Point Light, 2 Fog Volume, 3 PP Zone (BETA)
+    int   sceneLightPresetIdx  = 0;
+    int   sceneFogPresetIdx    = 0;
+    int   scenePpTcIdx         = 0;        // timecycle picked for a new PP zone
+    int   sceneEnvPresetIdx    = 0;        // Scene Look preset (weather + time of day)
+    char  sceneAnimSearch[48]{};          // Animation Library search text (478k clips)
+    int   sceneAnimLibIdx      = 0;        // Selected row in the Animation Library results
+    bool  sceneAnimLibLoop     = true;     // Loop the picked clip (off = play once and hold the last frame)
     char  sceneScenSearch[48]{};          // Live search filter string for scenarios (shared UI -> scene_creator)
     // Shades Studio 2.3 — Experimental Blueprint Mode (Hierarchy, Outliner Drag-Attach & Bone Slots)
     bool  sceneBlueprintMode     = false; // Enables Blueprint Mode strip, badges & Outliner drag-attach
@@ -1342,6 +1400,11 @@ struct ShadesState {
     bool  sceneBpDragPending     = false; // UI -> Script bridge for Outliner Drag-and-Drop Attach/Detach
     int   sceneBpDragSrcUid      = 0;
     int   sceneBpDragDstUid      = 0;     // 0 = Detach to World Root
+    // Studio Water FX kit (water EFFECTS only: real swimmable water is baked into the map and can't be moved)
+    int   sceneWaterKitIdx       = 0;     // picked tile in the Content Drawer "Water FX" folder
+    bool  sceneWaterOn           = false; // scene Water & Waves override active (reset on workspace close / Clear Scene)
+    float sceneWaterLevel        = 0.0f;  // sea level offset added on top of the World setting, -20..+30 m
+    float sceneWaveLevel         = -1.0f; // ocean wave strength: -1 = game default, 0..12 (Beaufort scale)
 
     // ---- Settings ----
     bool  lockControlsOpen = true;
@@ -1360,6 +1423,29 @@ struct ShadesState {
     bool  showLiveBlipSprite = false;
     int   extraToggleKeyIdx = 0;
     bool  sessionTelemetryLog = false;
+
+    // ---- rage.tools extras (features/rage_extras_fx.cpp) ----
+    bool  rxHealthBuff = false;
+    bool  rxStaminaBuff = false;
+    bool  rxAbilityBuff = false;
+    bool  rxStayCleanDry = false;
+    bool  rxLawIgnore = false;
+    float rxNoiseMult = 1.0f;        // footstep / movement noise heard by NPCs (1 = game default)
+    float rxVehDefense = 1.0f;       // damage you take while in a vehicle (1 = game default)
+    bool  rxMuteSpeech = false;
+    bool  rxDrunkVoice = false;
+    bool  rxUnderwaterGuns = false;
+    bool  rxNoWeaponBlock = false;
+    bool  rxEngineShield = false;
+    bool  rxRigidWheels = false;
+    bool  rxPolitePeds = false;
+    float rxShockRange = 1.0f;       // how far crowds notice gunshots / crashes (1 = game default)
+    bool  rxDistantSirens = false;
+    bool  rxSnowCover = false;
+    float rxSnowAmount = 0.6f;
+    bool  rxPinBeacons = true;
+    int   rxPinIdx = 0;
+    std::array<SavedPos, 8> rxMapPins{};
 };
 
 struct ToastEntry {
@@ -1391,6 +1477,7 @@ inline void pushAction(ActionId id) {
 }
 
 namespace features::telemetry { void logToast(const std::string& msg); }
+namespace engine::scene_log { void event(const char* tag, const char* fmt, ...); }
 
 inline void pushToast(const std::string& msg) {
     {
@@ -1399,6 +1486,7 @@ inline void pushToast(const std::string& msg) {
         if (g_toasts.size() > 3) g_toasts.pop_back();
     }
     features::telemetry::logToast(msg);
+    engine::scene_log::event("TOAST", "%s", msg.c_str());
 }
 
 void saveConfigIni(bool showToast = true);

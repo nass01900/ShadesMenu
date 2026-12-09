@@ -1,5 +1,7 @@
 #include "engine/crash_shield.h"
+#include "engine/feature_guard.h"
 #include "engine/sig_scan.h"
+#include "engine/scene_log.h"
 #include "scripthook_vi.h"
 #include "state.h"
 
@@ -35,7 +37,8 @@ static const char* kSlotNames[(int)Slot::Count] = {
     "WorldMissions",
     "MetaTuning",
     "VehCustomsV2",
-    "UiRender"
+    "UiRender",
+    "Sequencer"
 };
 
 // ============================================================================
@@ -139,7 +142,8 @@ static bool callWithSeh(RawVoidFn fn, void* ctx, DWORD* outCode, uintptr_t* outA
         fn(ctx);
         return true;
     } __except (
-        (*outCode = GetExceptionCode(),
+        (feature_guard::noteFaultCrumb(),
+         *outCode = GetExceptionCode(),
          *outAddr = reinterpret_cast<uintptr_t>(GetExceptionInformation()->ExceptionRecord->ExceptionAddress),
          (*outCode == EXCEPTION_ACCESS_VIOLATION ||
           *outCode == EXCEPTION_ILLEGAL_INSTRUCTION ||
@@ -173,7 +177,8 @@ static bool callLockedSeh(uintptr_t lockObj, uintptr_t lockFn, uintptr_t unlockF
         }
         return true;
     } __except (
-        (*outCode = GetExceptionCode(),
+        (feature_guard::noteFaultCrumb(),
+         *outCode = GetExceptionCode(),
          *outAddr = reinterpret_cast<uintptr_t>(GetExceptionInformation()->ExceptionRecord->ExceptionAddress),
          (*outCode == EXCEPTION_ACCESS_VIOLATION ||
           *outCode == EXCEPTION_ILLEGAL_INSTRUCTION ||
@@ -299,6 +304,18 @@ bool isQuarantined(Slot slot) {
     return g_slotQuarantined[idx].load(std::memory_order_relaxed);
 }
 
+void forgiveSlot(Slot slot) {
+    const int idx = static_cast<int>(slot);
+    if (idx < 0 || idx >= (int)Slot::Count) return;
+    g_slotConsecFaults[idx].store(0u, std::memory_order_relaxed);
+    g_slotCleanTicks[idx].store(0u, std::memory_order_relaxed);
+    g_slotQuarantined[idx].store(false, std::memory_order_relaxed);
+}
+
+const char* slotName(int idx) {
+    return (idx >= 0 && idx < (int)Slot::Count) ? kSlotNames[idx] : "?";
+}
+
 bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
     int idx = static_cast<int>(slot);
     if (idx < 0 || idx >= (int)Slot::Count || !fn) return false;
@@ -306,7 +323,11 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
 
     DWORD code = 0;
     uintptr_t addr = 0;
+    // Feature Guard breadcrumb: each slot starts clean; the outer slot's crumb comes back afterwards.
+    const bool* outerCrumb = feature_guard::saveCrumb();
+    feature_guard::clearCrumb();
     if (callWithSeh(fn, ctx, &code, &addr)) {
+        feature_guard::restoreCrumb(outerCrumb);
         if (g_slotConsecFaults[idx].load(std::memory_order_relaxed) > 0) {
             uint32_t clean = g_slotCleanTicks[idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (clean >= 120u) {
@@ -318,6 +339,9 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
     }
 
     // Hardware fault safely caught!
+    // Name the option that was running (it gets switched off next tick instead of pausing the module).
+    const bool blamed = feature_guard::onSlotFault(idx);
+    feature_guard::restoreCrumb(outerCrumb);
     g_sehTotalSaved.fetch_add(1u, std::memory_order_relaxed);
     g_slotCleanTicks[idx].store(0u, std::memory_order_relaxed);
     uint32_t consec = g_slotConsecFaults[idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -330,6 +354,7 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
         "[ShadesMenu] CrashShield SEH caught 0x%08X in %s @ %s (consec=%u)",
         static_cast<unsigned>(code), kSlotNames[idx], loc, consec);
     shviLog(logBuf);
+    scene_log::reportCaughtFault(kSlotNames[idx], static_cast<unsigned long>(code), addr);
 
     {
         std::lock_guard<std::mutex> lk(g_summaryMtx);
@@ -339,7 +364,9 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
 
     // Auto-quarantine recurring tick faults (never permanently quarantine Actions or UiRender unless 8x)
     uint32_t limit = (slot == Slot::Actions) ? 999u : ((slot == Slot::UiRender) ? 8u : (uint32_t)kMaxConsecutiveFaults);
-    if (consec >= limit) {
+    if (blamed) {
+        // Feature Guard owns this one: no module pause, no generic toast.
+    } else if (consec >= limit) {
         g_slotQuarantined[idx].store(true, std::memory_order_relaxed);
         char tb[160]{};
         std::snprintf(tb, sizeof(tb), "Crash Shield paused %s after fault — game kept running!", kSlotNames[idx]);

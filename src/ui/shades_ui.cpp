@@ -1,5 +1,6 @@
 #include "ui/shades_ui.h"
 #include "ui/scene_studio_ui.h"
+#include "engine/scene_log.h"
 #include "state.h"
 #include "features/spawner_fx.h"
 #include "features/scene_creator_fx.h"
@@ -9,6 +10,10 @@
 #include "data/gta6_tables.h"
 #include "data/leonida_extracted.h"
 #include "data/leonida_places.h"
+#include "ui/shades_logo.h"
+#include "engine/native_firewall.h"
+#include "engine/feature_guard.h"
+#include "data/map_regions.h"
 #include "features/shades_features.h"
 #include "features/charswap_economy_fx.h"
 #include "features/inventory_armory_fx.h"
@@ -16,6 +21,7 @@
 #include "features/world_missions_fx.h"
 #include "features/vehicle_customs_v2_fx.h"
 #include "features/meta_tuning_fx.h"
+#include "features/rage_extras_fx.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -30,8 +36,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shades::ui {
@@ -110,6 +118,10 @@ struct MenuItem {
     const char* btnText = "Run";
     uint32_t iconId = NOD_ICON_BOLT;
     bool isNew = false;
+    bool advanced = false;              // hidden in Simple mode
+    bool mergedHidden = false;          // "Apply" row folded into the dropdown above it (still bindable/searchable)
+    MenuItem* linkedAct = nullptr;      // dropdown -> its Apply action (fires on pick or inline button)
+    const char* simpleDesc = nullptr;   // plain-English help shown in Simple mode (desc keeps the technical text)
 
     bool*  bPtr = nullptr;
     float* fPtr = nullptr;
@@ -176,6 +188,7 @@ static std::vector<int> g_ddFilteredIdx;
 struct IndexedItem {
     MenuItem*   item = nullptr;
     std::string path; // e.g. "Player > Body & Relationship"
+    std::string hay;  // lowercase "label|desc|path", built once so search never allocates per frame
 };
 struct DisplayRow {
     MenuItem*   item = nullptr;        // non-null for real interactive rows
@@ -232,6 +245,15 @@ static void recordRecent(const char* lbl) {
     if (g_recents.size() > 10) g_recents.resize(10);
 }
 
+// Runs an Action item exactly like pressing its button (used by linked "pick + apply" dropdowns).
+static void fireMenuAction(MenuItem& a) {
+    if (a.type != ItemType::Action || a.action == ActionId::None) return;
+    a.pulse = 1.0f;
+    recordRecent(a.label);
+    if (a.action == ActionId::SceneOpenWorkspace) g_state.sceneWorkspaceOpen = true;
+    else g_pendingActions.push_back(a.action);
+}
+
 static uint32_t getKeybindVk(const char* lbl) {
     if (!lbl || !lbl[0]) return 0;
     for (const auto& kb : g_keybinds) if (kb.itemLabel == lbl) return kb.vk;
@@ -281,14 +303,17 @@ static void setKeybind(const char* lbl, uint32_t vk) {
     requestConfigSave();
 }
 
+// label -> first index in g_allIndexedItems (rebuilt with the index). Bookmarks, recents and keybinds
+// resolve their rows every frame, so this replaces a linear scan of ~2,500 labels per lookup.
+static std::unordered_map<std::string, size_t> g_labelToIndex;
+
 static MenuItem* findIndexedItemByLabel(const std::string& lbl, std::string* outPath = nullptr) {
-    for (const auto& idx : g_allIndexedItems) {
-        if (idx.item && lbl == idx.item->label) {
-            if (outPath) *outPath = idx.path;
-            return idx.item;
-        }
-    }
-    return nullptr;
+    const auto hit = g_labelToIndex.find(lbl);
+    if (hit == g_labelToIndex.end() || hit->second >= g_allIndexedItems.size()) return nullptr;
+    const auto& idx = g_allIndexedItems[hit->second];
+    if (!idx.item) return nullptr;
+    if (outPath) *outPath = idx.path;
+    return idx.item;
 }
 
 static void indexItemsRec(std::vector<MenuItem>& list, const std::string& prefix) {
@@ -297,7 +322,10 @@ static void indexItemsRec(std::vector<MenuItem>& list, const std::string& prefix
             std::string sub = prefix.empty() ? std::string(it.label) : (prefix + " > " + it.label);
             indexItemsRec(it.children, sub);
         } else if (it.type != ItemType::Section) {
-            g_allIndexedItems.push_back(IndexedItem{ &it, prefix });
+            IndexedItem ix{ &it, prefix, {} };
+            ix.hay = std::string(it.label ? it.label : "") + "|" + (it.desc ? it.desc : "") + "|" + prefix;
+            for (char& c : ix.hay) c = (char)std::tolower((unsigned char)c);
+            g_allIndexedItems.push_back(std::move(ix));
         }
     }
 }
@@ -308,9 +336,15 @@ static void rebuildGlobalIndex() {
         if (t.badge && std::strcmp(t.badge, "SAVED") == 0) continue;
         indexItemsRec(t.items, t.shortLabel);
     }
+    g_labelToIndex.clear();
+    g_labelToIndex.reserve(g_allIndexedItems.size());
+    for (size_t k = 0; k < g_allIndexedItems.size(); ++k) {
+        const MenuItem* it = g_allIndexedItems[k].item;
+        if (it && it->label) g_labelToIndex.emplace(it->label, k);   // emplace keeps the first match
+    }
 }
 
-static int collectActiveConflicts(std::vector<std::string>& out) {
+static int collectActiveConflicts(std::vector<const char*>& out) {   // literals only: no per-frame allocation
     out.clear();
     const auto& s = g_state;
     if (s.noclip && (s.freeCamEnabled || s.sceneStudioCam)) out.push_back("Noclip + FreeCam/Studio Cam");
@@ -556,6 +590,452 @@ static void drawTextCenter(const NodDrawApi* d, float cx, float y, float sz, Nod
 }
 
 // ============================================================================
+// Menu Organizer (runs once after the tree is built)
+//  - Simple / Advanced: tags expert-only sliders so Simple mode can hide them
+//  - "Pick + Apply" pairs: the Apply row folds into the dropdown above it
+//  - Label cleanup: drops "(1,458 - Searchable!)" style noise from labels
+//  - Old labels are kept as aliases so saved bookmarks & keybinds keep working
+// ============================================================================
+static std::deque<std::string> g_labelPool;   // stable storage for cleaned labels
+static std::vector<std::pair<std::string, std::string>> g_labelAliases;   // old -> new
+
+static bool containsAny(const char* s, std::initializer_list<const char*> keys) {
+    if (!s) return false;
+    for (const char* k : keys) if (std::strstr(s, k)) return true;
+    return false;
+}
+
+static bool isExpertSlider(const MenuItem& m) {
+    if (m.type != ItemType::SliderFloat && m.type != ItemType::SliderInt) return false;
+    return containsAny(m.label, { "Multiplier", "Scalar", "<0 def", "0 = def", "Emissive" });
+}
+
+// Drops a trailing "(...)" when it only carries counts / jargon, e.g. "Tattoo Design (1,458 - Searchable!)".
+static std::string cleanMenuLabel(const char* label) {
+    std::string s = label ? label : "";
+    for (int pass = 0; pass < 2; ++pass) {
+        if (s.size() < 4 || s.back() != ')') break;
+        const size_t open = s.rfind(" (");
+        if (open == std::string::npos || open == 0) break;
+        const std::string inner = s.substr(open + 2, s.size() - open - 3);
+        bool noise = false;
+        for (char c : inner) if (c >= '0' && c <= '9') { noise = true; break; }
+        if (!noise) noise = containsAny(inner.c_str(), { "Searchable", "Incl.", "Auto-Matched", "Direct Batch", "TX", "INI" });
+        if (!noise) break;
+        s.erase(open);
+    }
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    return s.empty() ? std::string(label ? label : "") : s;
+}
+
+static void linkApplyPairs(std::vector<MenuItem>& v) {
+    // Dropdowns whose next row is NOT "apply the picked thing" (picking must not fire it).
+    static const char* const kNoLink[] = {
+        "Target Currency Slot", "Saved Position Slot", "Projectile Impact Override",
+        "Special Gun Explosion Style", "Mod Category to Remove", "Attach Bone", "Clock Speed",
+        "Pin Slot",
+    };
+    for (size_t i = 0; i + 1 < v.size(); ++i) {
+        MenuItem& c = v[i];
+        MenuItem& a = v[i + 1];
+        if (c.type != ItemType::Cycler || a.type != ItemType::Action || a.action == ActionId::None) continue;
+        bool skip = false;
+        for (const char* k : kNoLink) if (c.label && std::strncmp(c.label, k, std::strlen(k)) == 0) { skip = true; break; }
+        if (skip) continue;
+        c.linkedAct = &a;
+        a.mergedHidden = true;
+        if (!c.desc || !c.desc[0]) c.desc = a.desc;
+    }
+}
+
+static void organizeList(std::vector<MenuItem>& v, bool parentAdv) {
+    for (auto& m : v) {
+        if (parentAdv) m.advanced = true;
+        if (isExpertSlider(m)) m.advanced = true;
+        if (m.type == ItemType::Folder) organizeList(m.children, m.advanced);
+    }
+    linkApplyPairs(v);
+}
+
+// ---- Plain-English help for Simple mode ---------------------------------------------------------
+// Many option descriptions were written for modders ("PED::SET_PED_DRUNKNESS", "writes CPed*").
+// Simple mode shows them without engine names; when nothing readable is left it shows a short how-to
+// for that kind of row instead. Advanced mode keeps the original text. Runs once when the menu is built.
+namespace plain_text {
+
+constexpr char kGap = 1;   // marks where engine jargon was cut out
+
+inline bool isUpTok(char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+inline bool isAlnum(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
+inline bool isIdCh(char c) { return isAlnum(c) || c == '_'; }
+inline bool isHexCh(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+inline char lowerCh(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
+
+inline size_t skipArgs(const std::string& d, size_t j) {   // "(...)" right after a call name
+    if (j < d.size() && d[j] == '(') {
+        const size_t k = d.find(')', j);
+        if (k != std::string::npos && k - j <= 48) return k + 1;
+    }
+    return j;
+}
+
+// Length of an engine name starting at i, 0 if it is an ordinary word.
+inline size_t codeTokenLen(const std::string& d, size_t i) {
+    const size_t n = d.size();
+    if (d[i] == '0' && i + 2 < n && (d[i + 1] == 'x' || d[i + 1] == 'X') && isHexCh(d[i + 2])) {   // 0xHEX
+        size_t j = i + 2;
+        while (j < n && isHexCh(d[j])) ++j;
+        return (j < n && isIdCh(d[j])) ? 0 : j - i;
+    }
+    if (!isIdCh(d[i])) return 0;
+    size_t j = i;
+    bool scoped = false;
+    int unders = 0, lowerN = 0;
+    while (j < n) {
+        const char c = d[j];
+        if (isIdCh(c)) {
+            if (c == '_') ++unders;
+            else if (c >= 'a' && c <= 'z') ++lowerN;
+            ++j;
+        } else if (c == ':' && j + 2 < n && d[j + 1] == ':' && isIdCh(d[j + 2])) {
+            scoped = true;
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    const size_t len = j - i;
+    bool code = false;
+    if (scoped) {
+        code = true;                                   // PED::SET_PED_SWEAT, fwEntity::SetMatrix
+    } else if (lowerN == 0 && unders >= 1 && len >= 5) {
+        code = true;                                   // SET_PED_SWEAT, FLY_TO, _SET_VEHICLE_FIXED_2
+    } else if (lowerN > 0 && unders >= 1 && len >= 6 && d[i] >= 'a' && d[i] <= 'z') {
+        code = true;                                   // g_script_store, str_request_set
+    } else if (unders == 0 && len >= 8 && d[i] >= 'a' && d[i] <= 'z') {
+        size_t k = i;                                  // fInitialDriveMaxFlatVel: short lower prefix + Capital
+        while (k < j && d[k] >= 'a' && d[k] <= 'z') ++k;
+        code = (k - i) <= 3 && k < j && d[k] >= 'A' && d[k] <= 'Z';
+    }
+    if (code && !scoped) {
+        if (i > 0 && (d[i - 1] == '/' || d[i - 1] == static_cast<char>(92))) return 0;   // inside a file path
+        if (j + 1 < n && d[j] == '.' && isAlnum(d[j + 1])) {                           // a file name
+            size_t e = j + 1;
+            while (e < n && isAlnum(d[e])) ++e;
+            const std::string ext = d.substr(j + 1, e - j - 1);
+            return (ext == "h" || ext == "cpp" || ext == "hpp") ? e - i : 0;   // source files are jargon; keep the rest
+        }
+    }
+    return code ? skipArgs(d, j) - i : 0;
+}
+
+// Engine names, their call arguments and chains like "A + B" / "A / B" become one gap each.
+inline bool cutCodeTokens(std::string& d) {
+    bool cut = false;
+    std::string o;
+    o.reserve(d.size());
+    const size_t n = d.size();
+    size_t i = 0;
+    while (i < n) {
+        const bool boundary = (i == 0) || !isIdCh(d[i - 1]);
+        const size_t len = boundary ? codeTokenLen(d, i) : 0;
+        if (len) {
+            size_t j = i + len;
+            for (;;) {   // "... + ENV_DIRT + WETNESS", "TASK_FLYING_CIRCLE / FLY_TO / AWAY", "0xD3/0xD5"
+                size_t k = j;
+                while (k < n && d[k] == ' ') ++k;
+                if (k >= n || (d[k] != '/' && d[k] != '+')) break;
+                size_t m = k + 1;
+                while (m < n && d[m] == ' ') ++m;
+                if (m >= n) break;
+                size_t l2 = codeTokenLen(d, m);
+                if (!l2) {   // an all-caps word in the chain
+                    size_t e = m;
+                    while (e < n && isUpTok(d[e])) ++e;
+                    if (e - m >= 2 && (e >= n || !isIdCh(d[e]))) l2 = skipArgs(d, e) - m;
+                }
+                if (!l2) break;
+                j = m + l2;
+            }
+            o.push_back(kGap);
+            i = j;
+            cut = true;
+            continue;
+        }
+        if (boundary && isIdCh(d[i])) {   // copy an ordinary word whole
+            size_t j = i;
+            while (j < n && isIdCh(d[j])) ++j;
+            o.append(d, i, j - i);
+            i = j;
+            continue;
+        }
+        o.push_back(d[i]);
+        ++i;
+    }
+    d.swap(o);
+    return cut;
+}
+
+inline bool replaceAll(std::string& d, const char* from, const char* to, bool asGap) {
+    const size_t fl = std::strlen(from);
+    bool any = false;
+    for (size_t p = d.find(from); p != std::string::npos; p = d.find(from, p)) {
+        const bool leftOk  = p == 0 || !isAlnum(d[p - 1]) || !isAlnum(from[0]);
+        const bool rightOk = p + fl >= d.size() || !isAlnum(d[p + fl]) || !isAlnum(from[fl - 1]);
+        if (!leftOk || !rightOk) { p += fl; continue; }
+        if (asGap) { d.replace(p, fl, 1, kGap); p += 1; }
+        else       { d.replace(p, fl, to); p += std::strlen(to); }
+        any = true;
+    }
+    return any;
+}
+
+struct Swap { const char* from; const char* to; };
+inline constexpr Swap kSwaps[] = {   // jargon with a plain word for it
+    { "MetaPed asset", "item" }, { "ped archetype", "character model" }, { "Streams ", "Loads " }, { "streams ", "loads " },
+};
+inline constexpr const char* kCutWords[] = {   // engine words with no meaning to players, longest first
+    "RAGE script runtime", "Batch Transaction", "CPed* expression graph", "expression graph", "ScriptCtxGuard",
+    "CHandlingData", "(SEH + VEH)", "Direct Batch TX", "Direct Batch", "Batch TX", "MetaPed", "CPed*", "RAGE",
+};
+
+// Words that only lead into the jargon that was cut ("... directly via <cut>").
+inline bool isLeadIn(const std::string& w) {
+    static const char* kLead[] = { "directly", "via", "on", "to", "in", "into", "through", "using", "from", "the",
+                                   "invokes", "calls", "with", "and", "&", "+", "of", "by", "direct" };
+    for (const char* l : kLead) if (w == l) return true;
+    return false;
+}
+
+inline void dropLeadIns(std::string& d) {
+    for (size_t g = d.find(kGap); g != std::string::npos; g = d.find(kGap, g + 1)) {
+        for (;;) {
+            size_t e = g;
+            while (e > 0 && d[e - 1] == ' ') --e;
+            size_t s = e;
+            while (s > 0 && d[s - 1] != ' ' && d[s - 1] != kGap) --s;
+            if (s == e) break;
+            std::string w = d.substr(s, e - s);
+            for (char& c : w) c = lowerCh(c);
+            if (!isLeadIn(w)) break;
+            d.erase(s, g - s);
+            g = s;
+        }
+    }
+    for (char& c : d) if (c == kGap) c = ' ';
+}
+
+inline bool isDash(const std::string& d, size_t p) {   // UTF-8 en / em dash
+    return p + 2 < d.size() && static_cast<unsigned char>(d[p]) == 0xE2 && static_cast<unsigned char>(d[p + 1]) == 0x80 &&
+           (static_cast<unsigned char>(d[p + 2]) == 0x93 || static_cast<unsigned char>(d[p + 2]) == 0x94);
+}
+
+inline void collapseSpaces(std::string& s) {
+    std::string o;
+    o.reserve(s.size());
+    for (char c : s) {
+        if (c == ' ' && (o.empty() || o.back() == ' ' || o.back() == '(')) continue;
+        if ((c == ',' || c == '.' || c == ')' || c == ';' || c == ':') && !o.empty() && o.back() == ' ') o.pop_back();
+        o.push_back(c);
+    }
+    s.swap(o);
+}
+
+inline void tidySpaces(std::string& s) {
+    collapseSpaces(s);
+    for (size_t p = s.find('('); p != std::string::npos;) {   // "()", "(+ /+)": brackets with nothing left inside
+        const size_t q = s.find(')', p);
+        if (q == std::string::npos) break;
+        bool keep = false;
+        for (size_t k = p + 1; k < q && !keep; ++k) keep = isAlnum(s[k]);
+        if (!keep) { s.erase(p, q - p + 1); p = s.find('(', p); }
+        else       { p = s.find('(', q); }
+    }
+    for (size_t p = s.find("[]"); p != std::string::npos; p = s.find("[]")) s.erase(p, 2);
+    collapseSpaces(s);
+}
+
+inline bool isEdge(char c) { return c == ' ' || c == ',' || c == ';' || c == ':' || c == '-' || c == '/' || c == '|' || c == '.'; }
+
+inline void trimTail(std::string& d) {
+    static const char* kTails[] = { " via", " using", " through", " on", " in", " to", " and", " with", " directly",
+                                    " beside", " from", " for", " at", " of", " into", " by", " across", " the", " a",
+                                    " an", " above", " below", " beyond", " behind", " beneath", " under", " over",
+                                    " near", " around", " toward", " towards" };
+    for (bool again = true; again;) {
+        again = false;
+        while (!d.empty() && (isEdge(d.back()) || d.back() == '&' || d.back() == '+')) d.pop_back();
+        for (const char* t : kTails) {
+            const size_t n = std::strlen(t);
+            if (d.size() > n && d.compare(d.size() - n, n, t) == 0) { d.erase(d.size() - n); again = true; }
+        }
+    }
+}
+
+inline bool startsWithConnector(const std::string& d) {
+    static const char* kWords[] = { "across", "when", "while", "every", "on", "via", "with", "for", "to", "from", "and",
+                                    "then", "per", "at", "into", "using", "through", "directly", "in", "after", "before",
+                                    "if", "plus", "behind", "beneath", "toward", "towards", "under", "over", "near",
+                                    "around", "inside", "by", "of", "onto", "within", "up", "down", "as", "beyond" };
+    size_t e = 0;
+    while (e < d.size() && d[e] != ' ' && d[e] != ',') ++e;
+    std::string w = d.substr(0, e);
+    for (char& c : w) c = lowerCh(c);
+    for (const char* k : kWords) if (w == k) return true;
+    return false;
+}
+
+// Plain version of `desc`, or "" when nothing readable is left. `changed`: something was rewritten.
+inline std::string plainEnglish(const char* desc, bool& changed) {
+    changed = false;
+    if (!desc || !desc[0]) return std::string();
+    std::string d = desc;
+    bool swapped = false, cut = false;
+    for (const Swap& s : kSwaps) swapped |= replaceAll(d, s.from, s.to, false);
+    for (const char* w : kCutWords) cut |= replaceAll(d, w, nullptr, true);
+    cut |= cutCodeTokens(d);
+    if (!cut && !swapped) return d;
+    changed = true;
+    if (!cut) return d;   // only words swapped: the sentence is still whole
+    dropLeadIns(d);
+    tidySpaces(d);
+    bool frag = false;
+    for (;;) {   // leading separators; '+' / '&' mean "and also <cut>": what follows is an add-on, not a sentence
+        if (!d.empty() && (isEdge(d[0]) || d[0] == '+' || d[0] == '&')) {
+            if (d[0] == '+' || d[0] == '&') frag = true;
+            d.erase(0, 1);
+        } else if (isDash(d, 0)) {
+            d.erase(0, 3);
+        } else {
+            break;
+        }
+    }
+    trimTail(d);
+    if (d.empty() || startsWithConnector(d)) return std::string();
+    int words = 0, lower = 0;
+    bool inWord = false;
+    for (char c : d) {
+        if (c == ' ') inWord = false;
+        else if (!inWord) { inWord = true; ++words; }
+        if (c >= 'a' && c <= 'z') ++lower;
+    }
+    if ((frag && words < 4) || words < 2 || lower < 6) return std::string();
+    if (d.front() == '(' && d.back() == ')' && std::count(d.begin(), d.end(), '(') == 1) d = d.substr(1, d.size() - 2);
+    if (!d.empty() && d[0] >= 'a' && d[0] <= 'z') d[0] = static_cast<char>(d[0] - 32);
+    return d;
+}
+
+} // namespace plain_text
+
+static const char* plainDescFor(const MenuItem& m) {
+    if (m.type == ItemType::Folder || m.type == ItemType::Section) return nullptr;
+    bool changed = false;
+    std::string out = plain_text::plainEnglish(m.desc, changed);
+    const bool noDesc = !m.desc || !m.desc[0];
+    if ((changed && out.empty()) || noDesc) {   // nothing readable: a how-to for this kind of row
+        switch (m.type) {
+            case ItemType::Toggle:      out = "Press Enter / A to turn it on or off."; break;
+            case ItemType::Action:      out = "Press Enter / A to do it now."; break;
+            case ItemType::SliderFloat:
+            case ItemType::SliderInt:   out = "Use Left / Right to change the value."; break;
+            case ItemType::Cycler:      out = "Left / Right to change, Enter / A to pick from the list."; break;
+            case ItemType::Info:        out = "Live info, updates by itself."; break;
+            default: break;
+        }
+    } else if (!out.empty() && out.back() != '.' && out.back() != '!' && out.back() != '?' && out.back() != ')') {
+        out += '.';
+    }
+    std::string hint;
+    if (m.type == ItemType::Cycler && m.linkedAct) hint += " Picking from the list applies it.";
+    if (m.label && std::strstr(m.label, "<0 def")) hint += " All the way left keeps the game default.";
+    else if (m.label && std::strstr(m.label, "0 = def")) hint += " 0 keeps the game default.";
+    if (!changed && !noDesc && hint.empty()) return nullptr;   // already plain: Simple mode shows it as is
+    out += hint;
+    if (!out.empty() && out[0] == ' ') out.erase(0, 1);
+    if (out.empty()) return nullptr;
+    g_labelPool.push_back(std::move(out));
+    return g_labelPool.back().c_str();
+}
+
+static void simplifyDescsRec(std::vector<MenuItem>& v) {
+    for (auto& m : v) {
+        if (m.type == ItemType::Folder) simplifyDescsRec(m.children);
+        else m.simpleDesc = plainDescFor(m);
+    }
+}
+
+static void collectLabelsRec(std::vector<MenuItem>& v, std::vector<MenuItem*>& out) {
+    for (auto& m : v) {
+        if (m.type == ItemType::Folder) collectLabelsRec(m.children, out);
+        else if (m.type != ItemType::Section) out.push_back(&m);
+    }
+}
+
+static void organizeMenuTree() {
+    for (auto& t : g_tabs) organizeList(t.items, false);
+    for (auto& t : g_tabs) simplifyDescsRec(t.items);   // before labels are cleaned (reads "<0 def" hints)
+
+    // Clean labels, keeping every label unique (search / bookmarks / keybinds key on labels).
+    std::vector<MenuItem*> all;
+    for (auto& t : g_tabs) collectLabelsRec(t.items, all);
+    std::unordered_map<std::string, int> taken;
+    for (MenuItem* m : all) if (m->label) taken[m->label]++;
+    for (MenuItem* m : all) {
+        if (!m->label) continue;
+        std::string cl = cleanMenuLabel(m->label);
+        if (cl == m->label || taken.count(cl)) continue;
+        taken[cl]++;
+        g_labelPool.push_back(cl);
+        g_labelAliases.emplace_back(m->label, cl);
+        m->label = g_labelPool.back().c_str();
+    }
+
+    // Options renamed by hand (old label -> new label) so saved stars / hotkeys follow them.
+    static const char* const kRenamed[][2] = {
+        { "Reset Quarantined Modules", "Allow Crashed Options Again" },
+    };
+    for (const auto& r : kRenamed) g_labelAliases.emplace_back(r[0], r[1]);
+
+    // Migrate saved bookmarks & keybinds that still use old labels.
+    bool changed = false;
+    for (const auto& al : g_labelAliases) {
+        for (auto& b : g_bookmarks) if (b == al.first) { b = al.second; changed = true; }
+        for (auto& k : g_keybinds) if (k.itemLabel == al.first) { k.itemLabel = al.second; changed = true; }
+    }
+    if (changed) requestConfigSave();
+}
+
+// Simple / Advanced visibility
+static bool itemVisible(const MenuItem& m);
+static int visibleChildCount(const MenuItem& f) {
+    int n = 0;
+    for (const auto& c : f.children) if (c.type != ItemType::Section && itemVisible(c)) ++n;
+    return n;
+}
+static bool itemVisible(const MenuItem& m) {
+    if (m.mergedHidden) return false;
+    if (m.advanced && !g_state.menuAdvancedMode) return false;
+    if (m.type == ItemType::Folder) return visibleChildCount(m) > 0;
+    return true;
+}
+
+// "Switched off after a crash" list for the Safety page (runs under g_mutex in render).
+static std::string crashedOptionsSummary() {
+    namespace FG = shades::engine::feature_guard;
+    std::string out;
+    for (long off : FG::disabledOffsets()) {
+        const bool* f = reinterpret_cast<const bool*>(reinterpret_cast<const char*>(&g_state) + off);
+        if (!out.empty()) out += ", ";
+        out += labelForStateFlag(f);
+    }
+    for (uint32_t a : FG::blockedActions()) {
+        if (!out.empty()) out += ", ";
+        out += labelForAction(static_cast<ActionId>(a));
+    }
+    return out.empty() ? std::string("None") : out;
+}
+
+// ============================================================================
 // Build Complete 100%-Functional Menu Tree (Zero Placeholders)
 // ============================================================================
 void buildMenuTreeLocked() {
@@ -641,6 +1121,9 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Infinite Stamina", "PED::SET_PED_STAMINA_FULL_FRACTION + RESET_PED_STAMINA", &s.infStamina));
         v.push_back(makeSldF("Stamina Recharge Multiplier", "PED::SET_STAMINA_RECHARGE_MULTIPLIER", &s.staminaRechargeMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
         v.push_back(makeTog("Infinite Special Ability Meter", "PLAYER::VI_CHARGE_SPECIAL_ABILITY every tick", &s.infSpecialMeter));
+        v.push_back(markNew(makeTog("Health Buff", "Turns on the game's own health buff (the one food and rest give you) and keeps it active", &s.rxHealthBuff)));
+        v.push_back(markNew(makeTog("Stamina Buff", "Turns on the game's own stamina buff and keeps it active", &s.rxStaminaBuff)));
+        v.push_back(markNew(makeTog("Special Ability Buff", "Turns on the game's own special-ability buff and keeps it active", &s.rxAbilityBuff)));
         v.push_back(makeTog("Infinite Underwater Breath", "PLAYER::SET_PLAYER_UNDERWATER_BREATH_PERCENT(100%)", &s.infBreath));
         v.push_back(makeTog("Full No Ragdoll", "PED::SET_PED_CAN_RAGDOLL(false) + blocking flags", &s.noRagdoll));
         v.push_back(makeTog("No Critical / Headshot Hits", "PED::SET_PED_CONFIG_FLAG(0xD1) + HEADSHOT_DAMAGE_MULTIPLIER(0)", &s.noHeadshotCrit));
@@ -655,6 +1138,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("No Collision (Walk Through)", "ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION", &s.noCollisionPlayer));
         v.push_back(makeTog("Everyone Ignores Player (Stealth)", "PLAYER::SET_EVERYONE_IGNORE_PLAYER", &s.everyoneIgnores));
         v.push_back(makeTog("Silent Footsteps", "PED::SET_PED_CONFIG_FLAG(0x3D, false) — stealth footsteps", &s.silentFootsteps));
+        v.push_back(markNew(makeSldF("Noise You Make", "How loud you are to NPCs and cops. 0 = silent, 1 = normal, 2 = twice as loud", &s.rxNoiseMult, 0.0f, 2.0f, 0.1f, "%.1fx")));
         v.push_back(makeSldF("Health Regen Multiplier", "PLAYER::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", &s.healthRegenMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
         v.push_back(makeSldI("Max Health Boost (0 = def)", "PED::SET_PED_MAX_HEALTH up to 2000 HP", &s.maxHealthBoost, 0, 2000, 50, "%d HP"));
         v.push_back(makeSldF("Animation Move Speed", "PED::SET_PED_MOVE_RATE_OVERRIDE (0.50x - 1.15x)", &s.animMoveSpeed, 0.50f, 1.15f, 0.05f, "%.2fx"));
@@ -672,6 +1156,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Instant Vehicle Bail-Out", "PED::_WARP_PED_OUT_OF_VEHICLE", ActionId::InstantBailOut, "Eject"));
         v.push_back(makeSldF("Wetness Height", "PED::SET_PED_WETNESS_HEIGHT", &s.wetnessHeight, 0.0f, 2.0f, 0.1f, "%.1f m"));
         v.push_back(makeSldF("Sweat Intensity", "PED::SET_PED_SWEAT", &s.sweatIntensity, 0.0f, 1.0f, 0.1f, "%.1f"));
+        v.push_back(markNew(makeTog("Stay Clean & Dry", "Keeps your clothes, hair and skin dry and your outfit free of dirt, even in rain or water", &s.rxStayCleanDry)));
         v.push_back(makeInf("Vitals Status", "Live HP, Armour & Stamina", [](const HudSnapshot& h) {
             char b[64]; std::snprintf(b, sizeof(b), "HP %d/%d | STAM %.0f%%", h.hp, h.maxHp, h.stamina); return std::string(b);
         }));
@@ -802,6 +1287,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Disable Law Incident Escalation", "PLAYER::_SET_LAW_INCIDENT_RESPONSE_DISABLED", &s.disableLawEscalation));
         v.push_back(makeTog("No Crime Reports (Per-Frame)", "WORLD::SUPPRESS_CRIME_REPORTS_THIS_FRAME", &s.noCrimeReports));
         v.push_back(makeTog("Off-Duty Cops (Ignore Crimes)", "Makes law enforcement friendly & ignores player crimes", &s.offDutyCops));
+        v.push_back(markNew(makeTog("Cops Overlook Me", "Patrolling police and the law system look past you (you can still get wanted for big crimes)", &s.rxLawIgnore)));
         v.push_back(makeTog("Polite Carjack (No Driver Fight)", "Pulled drivers flee calmly instead of fighting back", &s.politeCarjack));
         v.push_back(makeSldI("Wanted Level", "PLAYER::SET_PLAYER_WANTED_LEVEL", &s.wantedLevel, 0, 6, 1, "%d stars"));
         v.push_back(makeSldI("Max Wanted Star Cap", "PLAYER::SET_MAX_WANTED_LEVEL", &s.maxWantedCap, 0, 6, 1, "%d stars"));
@@ -916,6 +1402,16 @@ void buildMenuTreeLocked() {
         MenuTab tab{ "Teleport", "Teleport", nullptr, NOD_ICON_WAYPOINT, {} };
         auto& v = tab.items;
         v.push_back(makeSec("QUICK TELEPORT & SAVED SLOTS"));
+        v.push_back(markNew(makeInf("You Are Here", "The area you are in right now, from the game's own map outlines", [](const HudSnapshot& h) {
+            static float lastX = 1.0e9f, lastY = 1.0e9f;
+            static char where[96] = "";
+            if (std::fabs(h.px - lastX) + std::fabs(h.py - lastY) > 2.0f) {   // only after moving a bit
+                lastX = h.px;
+                lastY = h.py;
+                data::describeMapPosition(h.px, h.py, where, sizeof(where));
+            }
+            return std::string(where);
+        })));
         v.push_back(makeAct("Teleport to Map Waypoint", "Ground-snapped warp to MAP::GET_WAYPOINT_COORDS", ActionId::TpWaypoint, "Warp"));
         v.push_back(makeSldF("Forward Distance", "Meters jumped by Teleport Forward", &s.tpForwardDist, 2.0f, 100.0f, 2.0f, "%.0f m"));
         v.push_back(makeAct("Teleport Forward", "Jumps ahead along gameplay camera forward vector", ActionId::TpForward, "Warp"));
@@ -929,6 +1425,19 @@ void buildMenuTreeLocked() {
         v.push_back(makeCyc("Saved Position Slot", "5 bookmark slots (Slot 1 persists in ShadesMenu.ini)", &s.savedSlotIdx, {"Slot 1 (INI)","Slot 2","Slot 3","Slot 4","Slot 5"}));
         v.push_back(makeAct("Save Current Position to Slot", "Bookmarks current coordinates in selected slot", ActionId::SavePosSlot, "Save"));
         v.push_back(makeAct("Return to Saved Slot", "Warps back to saved coordinates in slot", ActionId::LoadPosSlot, "Load"));
+
+        v.push_back(markNew(makeSec("MAP PINS & ON-SCREEN MARKERS")));
+        v.push_back(markNew(makeDynCyc("Pin Slot", "Pick one of 8 pins. Each shows the area it was dropped in; pins are saved between sessions", &s.rxPinIdx, &features::rage_extras::g_pinSlotLabels)));
+        v.push_back(markNew(makeAct("Drop Pin Here", "Saves where you are standing into the selected pin", ActionId::RxPinDropHere, "Drop")));
+        v.push_back(markNew(makeAct("Pin Current Waypoint", "Saves your map waypoint into the selected pin", ActionId::RxPinFromWaypoint, "Pin")));
+        v.push_back(markNew(makeAct("Set GPS Route to Pin", "Puts a GPS route to the selected pin on your map and minimap", ActionId::RxPinRoute, "Route")));
+        v.push_back(markNew(makeAct("Teleport to Pin", "Warps you (or your vehicle) to the selected pin", ActionId::RxPinTeleport, "Warp")));
+        v.push_back(markNew(makeAct("Remove Selected Pin", "Empties the selected pin slot", ActionId::RxPinClear, "Remove")));
+        v.push_back(markNew(makeAct("Remove All Pins", "Empties all 8 pins. Press twice to confirm", ActionId::RxPinClearAll, "Clear")));
+        v.push_back(markNew(makeTog("Show Pins On Screen", "Draws a marker with the name and distance of each pin in the world, through walls", &s.rxPinBeacons)));
+        v.push_back(markNew(makeInf("Selected Pin", "Where the selected pin is and how far away it is", [](const HudSnapshot& h) {
+            return std::string(h.rxPinInfo);
+        })));
 
         v.push_back(markNew(makeSec("CURATED LOCATIONS (152)")));
         v.push_back(markNew(makeDynCyc("Location Category (11 Groups)", "Filter curated landmarks, safehouses, airports, islands & interiors", &s.v2LocCatIdx, &features::world_missions::g_locCatLabels)));
@@ -1067,6 +1576,8 @@ void buildMenuTreeLocked() {
         v.push_back(makeSldF("Aim Max Distance", "Max target lock distance in meters", &s.aimMaxDist, 20.0f, 300.0f, 10.0f, "%.0f m"));
         v.push_back(makeTog("Show Aim FOV Circle", "Draws DX12 FOV cone ring on screen center", &s.showAimFovCircle));
         v.push_back(makeTog("Show Center Crosshair", "Draws clean tactical crosshair on screen center", &s.showCenterCrosshair));
+        v.push_back(markNew(makeTog("Keep Gun Raised Near Walls", "Stops your character lowering the weapon when standing close to walls or objects", &s.rxNoWeaponBlock)));
+        v.push_back(markNew(makeTog("Shoot Underwater", "Lets you use your weapons while swimming underwater", &s.rxUnderwaterGuns)));
 
         v.push_back(markNew(makeSec("ADVANCED COMBAT & BALLISTICS")));
         v.push_back(markNew(makeTog("One-Hit Kill Mode", "Multiplies active weapon damage (10x) for instant takedowns", &s.wpnOneHitKill)));
@@ -1092,6 +1603,9 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Seatbelt (No Knock-Off)", "PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(1)", &s.vehSeatbelt));
         v.push_back(makeTog("Anti-Missile Lock-On", "SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON(false)", &s.vehAntiMissileLock));
         v.push_back(makeTog("No Engine Wear", "SET_VEHICLE_ENGINE_CAN_DEGRADE(false)", &s.vehNoEngineWear));
+        v.push_back(markNew(makeTog("Engine Shield (No Leaks or Misfires)", "Every car you drive stops leaking oil and fuel and its engine never misfires", &s.rxEngineShield)));
+        v.push_back(markNew(makeTog("Rigid Wheels (No Bent Rims)", "Crashes can't bend or warp the wheels of the car you drive", &s.rxRigidWheels)));
+        v.push_back(markNew(makeSldF("Damage You Take in Vehicles", "How much damage reaches you while you're in a vehicle. 1 = normal, lower = tougher", &s.rxVehDefense, 0.1f, 2.0f, 0.1f, "%.1fx")));
         v.push_back(makeTog("Boat Never Sinks", "SET_BOAT_SINKS_WHEN_WRECKED(false)", &s.boatNeverSinks));
         v.push_back(makeTog("Invisible Vehicle", "ENTITY::SET_ENTITY_VISIBLE(veh, false)", &s.vehInvisible));
         v.push_back(makeTog("Ghost Vehicle (Semi-Transparent)", "ENTITY::SET_ENTITY_ALPHA(veh, 102)", &s.vehGhost));
@@ -1101,7 +1615,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Fix Tyres & Wheels", "SET_VEHICLE_WHEELS_FIXED + TYRE_FIXED(0..7)", ActionId::FixTyresAndWheels, "Fix"));
         v.push_back(makeAct("Reset Wheels & Suspension", "VEHICLE::RESET_VEHICLE_WHEELS", ActionId::ResetWheelsAndSusp, "Reset"));
         v.push_back(makeAct("Wash Vehicle & Decals", "WASH_DECALS_FROM_VEHICLE + DIRT(0) + MUD(0)", ActionId::WashVehDecals, "Wash"));
-        v.push_back(makeAct("Stealth Vehicle (Clear Stolen)", "SET_VEHICLE_IS_STOLEN(false) + INFLUENCES_WANTED(false)", ActionId::StealthVehicle, "Run"));
+        v.push_back(makeAct("Stealth Vehicle (Clear Stolen)", "Registers the car to you and clears its stolen and wanted flags so cops stop caring about it", ActionId::StealthVehicle, "Run"));
         v.push_back(makeAct("Install Nitro / Boost Kit", "VEHICLE::ADD_VEHICLE_RECIPE Nitro Kit A & B", ActionId::InstallNitroKit, "Install"));
         v.push_back(makeAct("Install Bulletproof Windows", "VEHICLE::ADD_VEHICLE_RECIPE Bulletproof Glazing", ActionId::InstallBulletproofWindows, "Install"));
         v.push_back(makeAct("Apply Blackout Window Tint", "VEHICLE::ADD_VEHICLE_RECIPE Window Tint: Blackout", ActionId::ApplyBlackoutTint, "Tint"));
@@ -1174,6 +1688,7 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Siren Active", "SET_VEHICLE_SIREN", &s.sirenActive));
         v.push_back(makeTog("Siren Without Driver", "AUDIO::SET_SIREN_WITH_NO_DRIVER", &s.sirenNoDriver));
         v.push_back(makeTog("Mute Sirens", "SET_VEHICLE_HAS_MUTED_SIRENS", &s.muteSirens));
+        v.push_back(markNew(makeAct("Siren Chirp", "Gives a short police 'whoop' on the siren of the emergency vehicle you're in", ActionId::RxSirenChirp, "Whoop")));
         v.push_back(makeTog("Dancing Doors (Lowrider Wave)", "Animates all doors via SET_VEHICLE_DOOR_CONTROL", &s.dancingDoors));
         v.push_back(makeTog("Dynamic Point-Light Underglow", "GRAPHICS::DRAW_LIGHT_WITH_RANGE beneath vehicle", &s.dynamicUnderglow));
         v.push_back(makeCyc("Underglow Color", "Color or Rainbow cycle for underglow", &s.underglowColorIdx, kUnderglowNames));
@@ -1312,16 +1827,25 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Make All Random NPCs Flee", "PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME", &s.allPedsFlee));
 
         v.push_back(markNew(makeSec("STORY MISSION LAUNCHER (145 MISSIONS)")));
-        v.push_back(markNew(makeInf("Active Mission", "Live running story mission detected directly from engine", [](const HudSnapshot& h) {
+        v.push_back(markNew(makeInf("Active Mission", "The story mission running right now, or what happened to the last one you started", [](const HudSnapshot& h) {
             return std::string(h.v2MissionStatus);
         })));
-        v.push_back(markNew(makeDynCyc("Mission Chapter Filter", "Filter story missions by Chapter 1 - 5 or All", &s.v2MissionChapIdx, &features::world_missions::g_missionChapLabels)));
-        v.push_back(markNew(makeDynCyc("Story Mission (145 — Searchable!)", "Press Enter / A to search all 145 GTA VI story missions", &s.v2MissionIdx, &features::world_missions::g_missionLabels)));
-        v.push_back(markNew(makeAct("Launch Selected Mission", "Starts the selected mission script directly in RAGE script runtime", ActionId::V2MissionLaunch, "Launch")));
-        v.push_back(markNew(makeAct("Skip Current Mission Stage", "Dispatches verified UI script event to advance mission checkpoint", ActionId::V2MissionSkipStage, "Skip")));
-        v.push_back(markNew(makeAct("Restart Current Mission Stage", "Dispatches verified UI script event to retry current stage", ActionId::V2MissionRestartStage, "Stage")));
-        v.push_back(markNew(makeAct("Restart Entire Mission", "Dispatches verified UI script event to restart mission from start", ActionId::V2MissionRestart, "Restart")));
-        v.push_back(markNew(makeAct("Quit Active Mission", "Dispatches verified UI script event to exit back to Free Roam", ActionId::V2MissionQuit, "Quit")));
+        v.push_back(markNew(makeDynCyc("Mission Chapter Filter", "Show missions from one chapter, or all of them", &s.v2MissionChapIdx, &features::world_missions::g_missionChapLabels)));
+        v.push_back(markNew(makeDynCyc("Story Mission (145 — Searchable!)", "Pick a story mission. Missions the story hasn't reached yet usually close right away; the status line tells you", &s.v2MissionIdx, &features::world_missions::g_missionLabels)));
+        v.push_back(markNew(makeAct("Launch Selected Mission", "Starts the mission. If another mission is running you have to press twice. A mission that crashed the game before is blocked", ActionId::V2MissionLaunch, "Launch")));
+        v.push_back(markNew(makeAct("Skip Current Mission Stage", "Skips to the next checkpoint of the running mission", ActionId::V2MissionSkipStage, "Skip")));
+        v.push_back(markNew(makeAct("Restart Current Mission Stage", "Retries the current checkpoint", ActionId::V2MissionRestartStage, "Stage")));
+        v.push_back(markNew(makeAct("Restart Entire Mission", "Starts the running mission over from the beginning", ActionId::V2MissionRestart, "Restart")));
+        v.push_back(markNew(makeAct("Quit Active Mission", "Leaves the running mission and returns to free roam", ActionId::V2MissionQuit, "Quit")));
+
+        v.push_back(markNew(makeSec("ENCOUNTERS & SIDE CONTENT")));
+        v.push_back(markNew(makeInf("Encounter Status", "What the last thing you started from this list is doing", [](const HudSnapshot& h) {
+            return std::string(h.wsStatus);
+        })));
+        v.push_back(markNew(makeDynCyc("Encounter Type", "Random encounters, strangers, robberies, gang hideouts, drug stash tips, activities and side jobs", &s.wsCatIdx, &features::world_missions::g_wsCatLabels)));
+        v.push_back(markNew(makeDynCyc("Encounter / Activity", "Pick one to start it near you. Many only work at their own place, time of day or story point; if so it closes right away and the status line says so", &s.wsIdx, &features::world_missions::g_wsLabels)));
+        v.push_back(markNew(makeAct("Start Selected Encounter", "Starts the encounter or activity. Anything that crashed the game before is blocked automatically", ActionId::WorldScriptLaunch, "Start")));
+        v.push_back(markNew(makeAct("Stop Started Encounter", "Stops the encounter or activity you started from this list", ActionId::WorldScriptStop, "Stop")));
 
         v.push_back(markNew(makeSec("MACRO SCRIPT RUNNER (.MS SCRIPTS)")));
         v.push_back(markNew(makeInf("Macro Runner Status", "Live execution status for scripts\\ShadesScripts\\*.ms", [](const HudSnapshot& h) {
@@ -1487,6 +2011,8 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Random Cops", "WORLD::SET_CREATE_RANDOM_COPS", &s.randomCops));
         v.push_back(makeTog("Random Trains", "WORLD::SET_RANDOM_TRAINS", &s.randomTrains));
         v.push_back(makeTog("Random Boats", "WORLD::SET_RANDOM_BOATS", &s.randomBoats));
+        v.push_back(markNew(makeTog("Polite Pedestrians", "People don't get angry or pick fights when you bump into them or block their way", &s.rxPolitePeds)));
+        v.push_back(markNew(makeSldF("Crowd Reaction Range", "How far away people notice gunshots, crashes and explosions. 0 = nobody reacts, 1 = normal", &s.rxShockRange, 0.0f, 3.0f, 0.1f, "%.1fx")));
         v.push_back(makeAct("Instant Refill Pedestrians", "WORLD::INSTANTLY_FILL_PED_POPULATION", ActionId::RefillPedPop, "Refill"));
         v.push_back(makeAct("Instant Refill Traffic", "WORLD::INSTANTLY_FILL_VEHICLE_POPULATION", ActionId::RefillTrafficPop, "Refill"));
         v.push_back(makeAct("Delete All Active Trains", "WORLD::DELETE_ALL_TRAINS", ActionId::DeleteAllTrains, "Clear"));
@@ -1641,6 +2167,14 @@ void buildMenuTreeLocked() {
         v.push_back(makeSldF("Puddle Level (<0 def)", "WEATHER::SET_PUDDLES", &s.puddleLevel, -0.1f, 1.0f, 0.1f, "%.1f"));
         v.push_back(makeAct("Dry Roads & Puddles Now", "WEATHER::DRY_ROADS_AND_PUDDLES_NOW", ActionId::DryRoadsNow, "Dry"));
         v.push_back(makeAct("Force Lightning Flash", "WEATHER::FORCE_LIGHTNING_FLASH", ActionId::ForceLightningFlash, "Flash"));
+        {   // Experimental: Leonida has no snow by default, so this lives in Advanced mode
+            MenuItem snowTog = markNew(makeTog("Snow Cover (Experimental)", "Covers the ground in snow. Turn off to melt it away again", &s.rxSnowCover));
+            snowTog.advanced = true;
+            v.push_back(std::move(snowTog));
+            MenuItem snowAmt = markNew(makeSldF("Snow Amount", "How thick the snow cover is while Snow Cover is on", &s.rxSnowAmount, 0.0f, 1.0f, 0.05f, "%.2f"));
+            snowAmt.advanced = true;
+            v.push_back(std::move(snowAmt));
+        }
         v.push_back(markNew(makeDynCyc("Timecycle Modifier (4,564 — Searchable!)", "All 4,564 GTA VI timecycles across 49 XML files — press Enter/A to search", &s.metaTimecycleIdx, &features::meta_tuning::g_timecycleLabels)));
         v.push_back(markNew(makeSldF("Timecycle Intensity", "Modifier blend strength (0.0 - 2.0)", &s.metaTimecycleStrength, 0.0f, 2.0f, 0.05f, "%.2f")));
         v.push_back(markNew(makeAct("Apply Timecycle Modifier", "Applies selected GTA VI timecycle modifier & intensity", ActionId::MetaAtmoApplyTimecycle, "Apply TC")));
@@ -1703,6 +2237,9 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Stop Active Speech", "AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH", ActionId::StopActiveSpeech, "Stop"));
         v.push_back(makeTog("Persistent Car Conversations", "AUDIO::SET_VEHICLE_CONVERSATIONS_PERSIST", &s.persistentCarConv));
         v.push_back(makeTog("Mute Scripted NPC Chatter", "AUDIO::SET_IS_SCRIPTED_SPEECH_DISABLED", &s.muteScriptedNpcChatter));
+        v.push_back(markNew(makeTog("Mute My Character", "Your character stops making comments, shouts and small talk", &s.rxMuteSpeech)));
+        v.push_back(markNew(makeTog("Slurred Drunk Voice", "Your character talks like they've had a few too many", &s.rxDrunkVoice)));
+        v.push_back(markNew(makeTog("Distant Police Sirens", "Adds far-off police sirens to the city soundscape", &s.rxDistantSirens)));
         v.push_back(makeTog("Vehicle Horn Enabled", "AUDIO::SET_HORN_ENABLED", &s.vehHornEnabled));
 
         v.push_back(makeSec("NOW PLAYING"));
@@ -1721,6 +2258,13 @@ void buildMenuTreeLocked() {
         auto& v = tab.items;
         v.push_back(markNew(makeAct("Open Director Studio Workspace", "Launches the bespoke 4-Zone Scene Creator UI (Top Transport, Asset/12-Set Deck, Outliner & 3D Gizmo Inspector)", ActionId::SceneOpenWorkspace, "OPEN STUDIO")));
         v.push_back(markNew(makeTog("Studio FreeCam (CAM FLY)", "Fly freely around your set (L-Stick/WASD, RT/LT, X/E place, Y/F freeze, R3/G pick)", &s.sceneStudioCam)));
+        v.push_back(markNew(makeDynCyc("Scene Look Preset", "Weather + time of day for your shot (the clock is frozen so it holds). Saved inside .shades.json projects", &s.sceneEnvPresetIdx, const_cast<std::vector<std::string>*>(&shades::features::scene_creator::envPresetLabels()))));
+        v.push_back(markNew(makeAct("Apply Scene Look", "Applies the Scene Look Preset above", ActionId::SceneApplyEnvPreset, "APPLY")));
+        v.push_back(markNew(makeTog("Scene Asset Pictures", "Shows a picture of the selected vehicle / NPC / animal in Scene Studio (renders from rage.tools, baked into ShadesData/previews.spack)", &s.sceneShowPreview)));
+        v.push_back(markNew(makeTog("Scene Auto-Save (Crash Backup)", "Backs up your scene to ShadesScenes/_autosave on a timer (only when something changed), instantly when Crash Recovery blocks a crash, and right before voice/scenario scans. Keeps the 8 newest. Restore via File > Load Last Autosave", &s.sceneAutosave)));
+        v.push_back(markNew(makeSldI("Auto-Save Interval", "Minutes between timed scene backups", &s.sceneAutosaveMin, 1, 30, 1, "%d min")));
+        v.push_back(markNew(makeAct("Load Last Autosave", "Restores the newest scene backup from ShadesScenes/_autosave (replaces the current scene)", ActionId::SceneLoadLastAutosave, "RESTORE")));
+        v.push_back(markNew(makeTog("Scene Safe Mode (Stability)", "ON = Scene Editor uses only game natives; blocks direct engine writes (RGB/neon/livery, outfits, morphs, walk styles, vocals). Turn OFF to test those. Logged to ShadesScene.log", &s.sceneSafeMode)));
         v.push_back(markNew(makeTog("Disable Idle Cinematic Cam", "Prevents GTA VI from auto-entering AFK/idle protagonist cinematic camera while Scene Studio is active", &s.sceneDisableIdleCam)));
         v.push_back(markNew(makeTog("Show 3D Reticle & XYZ Gizmo", "Draws projected 3D ground ring, facing arrow, XYZ axis gizmo & FX beacons", &s.sceneShowReticle)));
         v.push_back(markNew(makeTog("Show Director Flight HUD", "Shows compact top bar with scene status & flight controls when Studio UI is hidden", &s.sceneShowDirectorHud)));
@@ -1741,6 +2285,7 @@ void buildMenuTreeLocked() {
     {
         MenuTab tab{ "Settings", "Settings", nullptr, NOD_ICON_SETTINGS, {} };
         auto& v = tab.items;
+        v.push_back(makeTog("Advanced Mode (Show All Options)", "Off = Simple mode: hides expert tuning tools so the menu is easier to use. On = every option.", &s.menuAdvancedMode));
         v.push_back(makeSec("SHADES UI & APPEARANCE"));
         v.push_back(makeCyc("Color Theme", "Live Shades v1 color palette (GTA VI Vice Sunset default!)", &s.themeIdx, {"GTA VI Vice Sunset","Shades Midnight","Carbon Ember","Cyber Emerald","Stealth Mono","Original Nod Slate"}));
         v.push_back(makeCyc("Menu Layout", "Switch between Sidebar Rail, Top Tabs, or Compact Trainer", &s.layoutIdx, {"Sidebar Rail","Top Tabs","Compact Trainer"}));
@@ -1779,6 +2324,27 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Save Settings (ShadesMenu.ini)", "Writes theme, layout, HUD & toggles to ShadesMenu.ini", ActionId::SaveSettingsIni, "Save"));
         v.push_back(makeAct("Reset All Settings to Defaults", "Restores all toggles and UI layout to defaults", ActionId::ResetAllDefaults, "Reset"));
 
+        v.push_back(makeSec("SAFETY & RECOVERY"));
+        v.push_back(makeInf("Crash Protection", "Crashes the menu caught this session (the game kept running) and options it switched off", [](const HudSnapshot& h) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "%u blocked | %u options off", static_cast<unsigned>(h.crashShieldSaved),
+                          static_cast<unsigned>(shades::engine::feature_guard::optionsTurnedOff()));
+            return std::string(b);
+        }));
+        v.push_back(makeInf("Switched Off After a Crash", "When an option crashes, only that option is turned off and everything else keeps working", [](const HudSnapshot&) {
+            return crashedOptionsSummary();
+        }));
+        v.push_back(makeAct("Allow Crashed Options Again", "Lets options that were switched off after a crash run again and resumes any paused part of the menu", ActionId::ResetCrashShield, "Allow"));
+        v.push_back(makeAct("PANIC RESET (Disable All Mods)", "Turns off every active option and restores your character, camera and filters (Ctrl+Backspace)", ActionId::PanicResetAll, "PANIC"));
+        v.push_back(makeAct("Auto-Resolve Mod Conflicts", "Turns off one option of each pair that fights each other (e.g. Noclip + Free Cam)", ActionId::ResolveConflictsNow, "Fix"));
+        v.push_back(markNew(makeTog("Native Firewall (Anti-Crash)", "Every risky game call (NPC/player tasks, scenarios, animations, speech) goes through one safety gate: blocks calls on deleted entities, delays task starts that come too soon after a hard clear, blocks speech replays in the same frame as a stop, and refuses anything in ShadesFreezeBlacklist.txt. Logged as FIREWALL in ShadesScene.log", &s.nativeFirewall)));
+        v.push_back(markNew(makeInf("Firewall Activity", "Calls passed / delayed until safe / blocked / blacklisted this session", [](const HudSnapshot&) {
+            const auto st = shades::engine::fw::stats();
+            char b[96];
+            std::snprintf(b, sizeof(b), "%u ok | %u delayed | %u blocked | %u blacklisted", st.passed, st.deferred, st.blocked, st.blacklisted);
+            return std::string(b);
+        })));
+        v.push_back(markNew(makeTog("Crash Recovery (Anti-Crash)", "When the game is about to crash on a NULL or invalid pointer, abort just that game function and keep running (max 4x per spot, 24x per session). Every save is logged as CRASH-BLOCKED in ShadesScene.log. Save your scene after a block.", &s.crashRecovery)));
         v.push_back(makeSec("SCRIPTHOOK VI RUNTIME"));
         v.push_back(makeInf("Version / Build", "Shades Menu release version & SDK target", [](const HudSnapshot&) { return std::string("Shades ") + kShadesVersion + " (x64)"; }));
         v.push_back(markNew(makeInf("External Catalog", "Lazy background-loaded ShadesCatalog.json (zero startup stall)", [](const HudSnapshot& h) {
@@ -1802,9 +2368,6 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeInf("Crash Shield (SEH + VEH)", "Intercepts mod faults & verified engine NULL-derefs so GTA VI keeps running", [](const HudSnapshot& h) {
             return std::to_string(h.crashShieldSaved) + " blocked | " + std::string(h.crashShieldLast);
         })));
-        v.push_back(markNew(makeAct("Auto-Resolve Mod Conflicts", "Automatically disables conflicting toggle pairs cleanly", ActionId::ResolveConflictsNow, "Fix")));
-        v.push_back(markNew(makeAct("PANIC RESET (Disable All Mods)", "Instantly disables all active mods, restores character/horse/cam/filters (Hotkey: Ctrl+Bksp)", ActionId::PanicResetAll, "PANIC")));
-        v.push_back(markNew(makeAct("Reset Quarantined Modules", "Re-enables any ShadesMenu module paused by Crash Shield", ActionId::ResetCrashShield, "Reset")));
         v.push_back(markNew(makeTog("Session Telemetry & Script Log", "Zero-lag log of actions, toasts, mission scripts (1Hz) & perf to ShadesSession.log", &s.sessionTelemetryLog)));
         v.push_back(markNew(makeAct("Mark Bug Snapshot (F10)", "Saves coords, active scripts, aimed & nearby entities to ShadesSession.log", ActionId::MarkBugSnapshot, "Mark")));
         v.push_back(markNew(makeAct("Dump Active Game Scripts", "Writes all running GtaThread script hashes to ShadesSession.log", ActionId::DumpActiveScripts, "Dump")));
@@ -1813,66 +2376,70 @@ void buildMenuTreeLocked() {
         g_tabs.push_back(std::move(tab));
     }
 
-    // Convert every tab's top-level sections into clean drill-down subfolder cards
-    struct FolderMeta { const char* secKey; const char* title; const char* sub; uint32_t icon; };
+    // Convert every tab's top-level sections into clean drill-down subfolder cards.
+    // adv = folder only shows in Advanced mode (Simple mode hides it).
+    struct FolderMeta { const char* secKey; const char* title; const char* sub; bool adv; uint32_t icon; };
     static constexpr FolderMeta kFolderMeta[] = {
-        { "SURVIVAL & VITALS",                    "Survival & Vitals",              "God mode, proofs, stamina, seat shuffle, stealth & vitals", NOD_ICON_HEART },
-        { "BODY STATS & ATTRIBUTES (SAVE-PERSISTENT)","Body Stats & Attributes (Save)", "Save-persistent muscle, weight, strength, health & stamina", NOD_ICON_STAR },
-        { "WARDROBE STUDIO (9,987 ITEMS & 353 OUTFITS)", "Wardrobe Studio (9,987 + 353)", "9,987 clothing items, 353 outfits, 10 custom slots & 9 3D bags", NOD_ICON_STAR },
-        { "TATTOO STUDIO (1,458 TATTOOS)",        "Tattoo Studio (1,458)",          "1,458 searchable tattoos across 13 body zones",             NOD_ICON_STAR },
-        { "BODY MORPH STUDIO (27 SLIDERS & SCALE)","Body Morph Studio (27 & Scale)", "27 real-time body morph sliders, presets & ped scale",      NOD_ICON_HEART },
-        { "ANIMATIONS (113), EMOTES, WALKS & VOCALS", "Animations, Emotes & Vocals", "113 catalog anims, 24 emotes, 15 moods, walk styles & 13 vocals", NOD_ICON_BOLT },
-        { "STATS EDITOR (214) & RELATIONSHIP / TEMPERAMENT", "Stats (214), Bond & Temp", "Direct 214-stat editor, Jason/Lucia bond & temperament", NOD_ICON_WRENCH },
-        { "CURATED LOCATIONS (152)",              "Curated Locations (152)",        "152 categorized Leonida landmarks, safehouses & GPS routes", NOD_ICON_HOUSE },
-        { "MLO INTERIORS (1,357) & WORLD LOCATIONS (879)","MLO Interiors (1,357) & World Locs", "1,357 positioned MLO interiors + 879 Leonida regions & streets", NOD_ICON_HOUSE },
-        { "DIRECT ARMORY (142 WEAPONS) & INVENTORY ITEMS", "Direct Armory (142) & 1,353 Att", "Direct CWeaponInventory 142 weapons, 1,353 auto-matched attachments & 241 items", NOD_ICON_GUN },
-        { "LIVE WEAPON BALLISTICS STUDIO (META TUNER)", "Live Weapon Ballistics Studio", "Direct CWeapon probe, damage/rate/recoil/knockback/projectile tuner & JSON presets", NOD_ICON_GUN },
-        { "VEHICLE CUSTOMIZER & TUNING STUDIO",   "Vehicle Customizer & Tuning",    "Compatible parts, direct shader RGB/rainbow, 4-ch neon, livery & trackers", NOD_ICON_WRENCH },
-        { "LIVE VEHICLE HANDLING STUDIO (CHandlingData)", "Live Vehicle Handling Studio", "Direct CHandlingData RAM tuning, true gravity, aero downforce, drift & JSON presets", NOD_ICON_CAR },
-        { "SHADESDATA OBJECT STUDIO (26,531 PROPS)", "ShadesData Object Studio (26,531)", "26,531 GTA VI props across 204 sets with automatic bounding-box ground snapping", NOD_ICON_STAR },
-        { "WEATHER, ATMOSPHERE & TIMECYCLES (168 / 4,564)", "Weather & 4,564 Timecycles", "168 weathers, 4,564 timecycles, Zeus storm, wind/rain & JSON presets", NOD_ICON_WEATHER },
-        { "OCEAN & FLOOD STUDIO",                 "Ocean & Flood Studio",           "Sea level (-100..+120m), 6 flood presets, storm waves & calm ocean", NOD_ICON_WORLD },
-        { "STORY MISSION LAUNCHER (145 MISSIONS)","Story Mission Launcher (145)",   "Async-stream & launch all 145 story missions + stage control", NOD_ICON_STAR },
-        { "MACRO SCRIPT RUNNER (.MS SCRIPTS)",    "Macro Script Runner (.ms)",      "Run custom .ms automation scripts from ShadesScripts\\",    NOD_ICON_WRENCH },
-        { "MOVEMENT POWERS & COMBAT",             "Movement Powers & Combat",       "Super run, interior sprint, auto-sprint, jump & melee",     NOD_ICON_BOLT },
-        { "WANTED, LAW & FACTIONS",               "Wanted, Law & Factions",         "Never wanted, 6-star cap, 17 factions, friendly gangs & wars", NOD_ICON_GUN },
-        { "PARTNER AI (JASON / LUCIA)",           "Partner AI (Jason / Lucia)",     "Partner god mode, infinite ammo, arm kit & orders",         NOD_ICON_HEART },
-        { "ACTIONS, SCENARIOS, ARMOUR & QOL",     "Actions, Scenarios & QOL",       "1,536 world scenarios, 6-slot armour, QTE assist & QOL",    NOD_ICON_WRENCH },
-        { "CHARACTER SWAP (STORY + ALL LIVE NPCS & ANIMALS)", "Character Swap (2,700+ Models)", "Story chars, all 2,453 NPCs, 261 animals, possess, clone & voice scanner", NOD_ICON_STAR },
-        { "MINIGAMES, ARCADES & ACTIVITIES",      "Minigames & 2,101 PS5 Coords",   "36 activities + 1,535 Leonida Places + 566 Secrets!",       NOD_ICON_WAYPOINT },
-        { "ECONOMY & REAL CASH (WALLET / BANK / POCKET)", "Economy & Real Cash",    "Direct Wallet/Bank/Pocket cash deposits + rich NPC drops",  NOD_ICON_BOLT },
-        { "SKILLS, UNLOCKS & MINIGAMES",          "Skills, Unlocks & Minigames",    "Max all attributes, 155 awards & instant hold/QTE assist",  NOD_ICON_WRENCH },
-        { "QUICK TELEPORT & SAVED SLOTS",         "Quick Teleport & Saved Slots",   "Waypoint, forward, nudge, nearest vehicle & 5 slots",       NOD_ICON_WAYPOINT },
-        { "KEYPAD & SAFE CODES (21 LOCATIONS)",   "Keypad & Safe Codes",            "Proximity code HUD & 21 Leonida keypad/safe warps",         NOD_ICON_STAR },
-        { "NOCLIP, MAP & LIVE COORDS",            "Noclip, Map & Live Coords",      "Free-fly noclip, freeze, fog-of-war reveal & GPS tools",    NOD_ICON_BOLT },
-        { "LOADOUTS, AMMO & EXPLOSIONS",          "Loadouts, Ammo & Explosions",    "21 kits, bottomless clip, inf ammo, 33 ammo & 68 blast tags", NOD_ICON_GUN },
-        { "SPECIAL GUNS & TELEKINESIS",           "Special Guns & Telekinesis",     "All 21 impact guns, 6 VFX blasts, gravity gun & slow-mo",   NOD_ICON_BOLT },
-        { "AIM ASSIST & CROSSHAIR",               "Aim Assist & Crosshair",         "Pure-native ADS aim assist, LOS check, FOV & crosshair",    NOD_ICON_WAYPOINT },
-        { "ADVANCED COMBAT & BALLISTICS",         "Advanced Combat & Ballistics",   "One-hit kill, non-lethal, triggerbot & DX12 hitmarker",     NOD_ICON_GUN },
-        { "PROTECTION, SHADERS & REPAIR",         "Protection, Presets & Repair",   "Invincible, infinite fuel, max upgrade, 199 presets & repair", NOD_ICON_WRENCH },
-        { "HANDLING, BOOST, STUNTS & AUTOPILOT",  "Handling, Boost, Fly & Stunts",  "Horn boost, Vehicle Fly, super brake, cruise, stunts & water", NOD_ICON_BOLT },
-        { "UTILITIES, SEATS, DOORS, ELS & TOW",   "Utilities, Doors, ELS & Tow",    "Doors, windows, underglow, ELS, Cargobob, tow & trains",    NOD_ICON_CAR },
-        { "PHYSICS & TIME",                       "Physics & Time",                 "Panic calm, time scale, gravity, blackout & traffic",       NOD_ICON_BOLT },
-        { "CROWD & CHAOS SANDBOX (SUBFOLDERS)",   "Crowd & Chaos Sandbox",          "7 organized chaos subfolders (vortex, dance, EMP, zombies)", NOD_ICON_STAR },
-        { "CAMERA, FILTERS & VISUALS",            "Camera, FOV, LOD & Visuals",     "Live FOV, LOD scale, Night Vision, 4 FPS presets & cam rigs", NOD_ICON_STAR },
-        { "ESP, RARE ANIMALS & CHAMS",            "ESP, Rare Animals & Chams",      "DX12 & OOTB Sprite ESP, 250 animal species & 3D chams",     NOD_ICON_WAYPOINT },
-        { "POPULATION",                           "Population & Ghost Town",        "Ghost Town, Ghost Highway, direct ped/traffic density & refills", NOD_ICON_WORLD },
-        { "PARTICLE FX & GHOST RIDER",            "Particle FX & Ghost Rider 2.0",  "Ghost Rider 2.0, 33 loops, 32 bursts, 22 impacts, color & motion", NOD_ICON_BOLT },
-        { "FREECAM & RT GRAPHICS CONTROLS",       "FreeCam & RT Graphics Controls", "True FreeCam, thermal vision, hide HUD & RT Reflections FPS", NOD_ICON_STAR },
-        { "ENGINE TWEAKS (23 GAMEPLAY MODS)",     "Engine Tweaks (23 Gameplay Mods)","Bullet magnetism, drive lock-on, ragdoll, combat & AI mods", NOD_ICON_WRENCH },
-        { "VEHICLES SPAWNER",                     "Vehicles Spawner",               "Live Vehicle pool dropdown, spawn inside & unlocked",         NOD_ICON_CAR },
-        { "NPCS & SPAWNED BODYGUARDS",            "NPCs & Spawned Bodyguards",      "Live NPC pool dropdown + spawn 1-7 armed loyal bodyguards",   NOD_ICON_HEART },
-        { "ANIMALS SPAWNER",                      "Animals Spawner",                "Live animal species dropdown incl. [LEG] & [MUT] fauna",      NOD_ICON_WORLD },
-        { "OBJECTS & PROPS SPAWNER",              "Objects & Props Spawner",        "Live named prop_* & loot object dropdown spawner",            NOD_ICON_STAR },
-        { "WEAPONS, PICKUPS & CLEANUP",           "Weapons, Pickups & Cleanup",     "Ground weapon drop + Delete Last / Delete All spawned",       NOD_ICON_GUN },
-        { "OBJECT SPOONER & ATTACHMENT",          "Object Spooner & Attachment",    "Select, attach to 7 bones, live Z/yaw, freeze, bring & remove", NOD_ICON_WRENCH },
-        { "CLOCK & CALENDAR",                     "Clock & Calendar",               "Time presets, freeze clock, system sync & seasons",         NOD_ICON_STAR },
-        { "RADIO STUDIO (143 STATIONS)",          "Radio Studio (143 Stations)",    "All 143 wheel & hidden stations, 15 music cues & mobile radio", NOD_ICON_RADIO },
-        { "SCANNER, SPEECH & HORNS",              "Scanner, Speech & Horns",        "Police scanner APBs, expanded voice lines, chirp & horns",  NOD_ICON_BOLT },
-        { "NOW PLAYING",                          "Now Playing",                    "Live tuned station, track progress & playback status",   NOD_ICON_STAR },
-        { "SHADES UI & APPEARANCE",               "Shades UI & Appearance",         "6 themes, 3 layouts, banners, shimmer & spring motion",  NOD_ICON_STAR },
-        { "INPUT, HUD & CONFIG",                  "Input, HUD & Config",            "Mini-HUD, radar, compass, inspector, keys & INI save",   NOD_ICON_SETTINGS },
-        { "SCRIPTHOOK VI RUNTIME",                "ScriptHook VI Runtime",          "Live pools, native count, tick cost, reload & unload",   NOD_ICON_WRENCH }
+        { "SURVIVAL & VITALS", "Health & Protection", "God mode, immunity, buffs, stamina, stealth", false, NOD_ICON_HEART },
+        { "BODY STATS & ATTRIBUTES (SAVE-PERSISTENT)", "Body Stats", "Muscle, weight, strength - kept between sessions", false, NOD_ICON_STAR },
+        { "WARDROBE STUDIO (9,987 ITEMS & 353 OUTFITS)", "Clothing & Outfits", "Every clothing item, story outfits, bags", false, NOD_ICON_STAR },
+        { "TATTOO STUDIO (1,458 TATTOOS)", "Tattoos", "Add or remove tattoos by body zone", false, NOD_ICON_STAR },
+        { "BODY MORPH STUDIO (27 SLIDERS & SCALE)", "Body Shape", "Muscle, fat and frame sliders, body size", false, NOD_ICON_HEART },
+        { "ANIMATIONS (113), EMOTES, WALKS & VOCALS", "Animations & Emotes", "Dances, emotes, facial moods, walk styles", false, NOD_ICON_BOLT },
+        { "STATS EDITOR (214) & RELATIONSHIP / TEMPERAMENT", "Relationship & Stats", "Jason & Lucia bond, temperament, game stats", true, NOD_ICON_WRENCH },
+        { "CURATED LOCATIONS (152)", "Popular Locations", "Hand-picked landmarks, safehouses and hangouts", false, NOD_ICON_HOUSE },
+        { "MLO INTERIORS (1,357) & WORLD LOCATIONS (879)", "Interiors & Streets", "Go inside buildings or to any street or region", false, NOD_ICON_HOUSE },
+        { "DIRECT ARMORY (142 WEAPONS) & INVENTORY ITEMS", "Get Weapons & Items", "Every weapon, attachments and inventory items", false, NOD_ICON_GUN },
+        { "LIVE WEAPON BALLISTICS STUDIO (META TUNER)", "Weapon Tuning", "Damage, fire rate, recoil and projectile editor", true, NOD_ICON_GUN },
+        { "VEHICLE CUSTOMIZER & TUNING STUDIO", "Customize Vehicle", "Parts, paint, neon, liveries and custom builds", false, NOD_ICON_WRENCH },
+        { "LIVE VEHICLE HANDLING STUDIO (CHandlingData)", "Handling Editor", "Fine-tune grip, gravity, downforce and drift", true, NOD_ICON_CAR },
+        { "SHADESDATA OBJECT STUDIO (26,531 PROPS)", "All Props Library", "Every prop in the game, snapped to the ground", false, NOD_ICON_STAR },
+        { "WEATHER, ATMOSPHERE & TIMECYCLES (168 / 4,564)", "Weather & Sky", "Weather types, storms, wind, rain and visual filters", false, NOD_ICON_WEATHER },
+        { "OCEAN & FLOOD STUDIO", "Ocean & Flooding", "Raise or drain the sea, waves and floods", false, NOD_ICON_WORLD },
+        { "STORY MISSION LAUNCHER (145 MISSIONS)", "Story Missions", "Start, skip, restart or quit story missions", false, NOD_ICON_STAR },
+        { "ENCOUNTERS & SIDE CONTENT", "Encounters & Side Content", "352 random encounters, strangers, robberies, hideouts, activities", false, NOD_ICON_WORLD },
+        { "MACRO SCRIPT RUNNER (.MS SCRIPTS)", "Macro Scripts", "Run your own .ms automation scripts", true, NOD_ICON_WRENCH },
+        { "MOVEMENT POWERS & COMBAT", "Movement & Powers", "Super run, super jump, melee powers", false, NOD_ICON_BOLT },
+        { "WANTED, LAW & FACTIONS", "Wanted Level & Gangs", "Never wanted, police, gang relations", false, NOD_ICON_GUN },
+        { "PARTNER AI (JASON / LUCIA)", "Partner (Jason / Lucia)", "Make your partner invincible, armed, give orders", false, NOD_ICON_HEART },
+        { "ACTIONS, SCENARIOS, ARMOUR & QOL", "Actions & Poses", "Ragdoll, world poses, armour and handy extras", false, NOD_ICON_WRENCH },
+        { "CHARACTER SWAP (STORY + ALL LIVE NPCS & ANIMALS)", "Change Character", "Play as story characters, any NPC or animal", false, NOD_ICON_STAR },
+        { "MINIGAMES, ARCADES & ACTIVITIES", "Activities & Secrets", "Minigames, every named place and hidden secrets", false, NOD_ICON_WAYPOINT },
+        { "ECONOMY & REAL CASH (WALLET / BANK / POCKET)", "Money", "Add cash to your wallet, bank or pocket", false, NOD_ICON_BOLT },
+        { "SKILLS, UNLOCKS & MINIGAMES", "Skills & Unlocks", "Max skills, unlock awards, minigame helpers", false, NOD_ICON_WRENCH },
+        { "QUICK TELEPORT & SAVED SLOTS", "Quick Teleport", "Waypoint, nearest car and your saved spots", false, NOD_ICON_WAYPOINT },
+        { "MAP PINS & ON-SCREEN MARKERS", "Map Pins", "Drop up to 8 pins, GPS route or warp to them, see them on screen", false, NOD_ICON_WAYPOINT },
+        { "KEYPAD & SAFE CODES (21 LOCATIONS)", "Keypad & Safe Codes", "Show codes nearby, warp to locked doors and safes", false, NOD_ICON_STAR },
+        { "NOCLIP, MAP & LIVE COORDS", "Noclip & Map", "Fly through walls, reveal the map, coordinates", false, NOD_ICON_BOLT },
+        { "LOADOUTS, AMMO & EXPLOSIONS", "Loadouts & Ammo", "Weapon kits, infinite ammo, explosive rounds", false, NOD_ICON_GUN },
+        { "SPECIAL GUNS & TELEKINESIS", "Special Guns", "Gravity gun, telekinesis and fun guns", false, NOD_ICON_BOLT },
+        { "AIM ASSIST & CROSSHAIR", "Aim & Gun Handling", "Aim assist, crosshair, gun handling", false, NOD_ICON_WAYPOINT },
+        { "ADVANCED COMBAT & BALLISTICS", "Advanced Combat", "One-hit kills, triggerbot, hit markers", true, NOD_ICON_GUN },
+        { "PROTECTION, SHADERS & REPAIR", "Protection & Repair", "Invincible, fuel, upgrades, repair and cleaning", false, NOD_ICON_WRENCH },
+        { "HANDLING, BOOST, STUNTS & AUTOPILOT", "Driving, Boost & Stunts", "Boost, fly mode, stunts, cruise and autopilot", false, NOD_ICON_BOLT },
+        { "UTILITIES, SEATS, DOORS, ELS & TOW", "Doors, Seats & Lights", "Doors, windows, sirens, seats and towing", false, NOD_ICON_CAR },
+        { "PHYSICS & TIME", "Calm, Slow-Mo & Gravity", "Calm the city, slow motion, gravity", false, NOD_ICON_BOLT },
+        { "CROWD & CHAOS SANDBOX (SUBFOLDERS)", "Chaos & Crowds", "Vortexes, explosions, crowd waves and more", false, NOD_ICON_STAR },
+        { "CAMERA, FILTERS & VISUALS", "Camera & Filters", "Field of view, night vision, detail and camera", false, NOD_ICON_STAR },
+        { "ESP, RARE ANIMALS & CHAMS", "ESP & Wallhack", "See people, vehicles and rare animals through walls", false, NOD_ICON_WAYPOINT },
+        { "POPULATION", "Traffic & Pedestrians", "Ghost town, empty roads, crowd density and mood", false, NOD_ICON_WORLD },
+        { "PARTICLE FX & GHOST RIDER", "Particle Effects", "Ghost Rider, looping and burst effects", false, NOD_ICON_BOLT },
+        { "FREECAM & RT GRAPHICS CONTROLS", "Free Camera & Graphics", "Free camera, thermal vision, hide HUD", false, NOD_ICON_STAR },
+        { "ENGINE TWEAKS (23 GAMEPLAY MODS)", "Engine Tweaks", "Low-level gameplay and AI tweaks", true, NOD_ICON_WRENCH },
+        { "VEHICLES SPAWNER", "Spawn Vehicles", "Spawn any vehicle and get in", false, NOD_ICON_CAR },
+        { "NPCS & SPAWNED BODYGUARDS", "Spawn People & Bodyguards", "Spawn NPCs or armed bodyguards", false, NOD_ICON_HEART },
+        { "ANIMALS SPAWNER", "Spawn Animals", "Spawn any animal species", false, NOD_ICON_WORLD },
+        { "OBJECTS & PROPS SPAWNER", "Spawn Props", "Spawn props and loot objects", false, NOD_ICON_STAR },
+        { "WEAPONS, PICKUPS & CLEANUP", "Pickups & Cleanup", "Drop weapon kits, delete what you spawned", false, NOD_ICON_GUN },
+        { "OBJECT SPOONER & ATTACHMENT", "Edit & Attach Objects", "Move, freeze or attach spawned objects", true, NOD_ICON_WRENCH },
+        { "CLOCK & CALENDAR", "Time of Day", "Set the time, freeze the clock, seasons", false, NOD_ICON_STAR },
+        { "RADIO STUDIO (143 STATIONS)", "Radio Stations", "Every station including hidden ones, music cues", false, NOD_ICON_RADIO },
+        { "SCANNER, SPEECH & HORNS", "Police Scanner & Voices", "Scanner reports, voice lines and horns", false, NOD_ICON_BOLT },
+        { "NOW PLAYING", "Now Playing", "Current station and track", false, NOD_ICON_STAR },
+        { "SHADES UI & APPEARANCE", "Look & Layout", "Themes, layout and animations", false, NOD_ICON_STAR },
+        { "INPUT, HUD & CONFIG", "Controls & HUD", "Controller, HUD extras, menu size and position", false, NOD_ICON_SETTINGS },
+        { "SAFETY & RECOVERY", "Safety & Recovery", "Crash protection, panic reset, conflict fixer", false, NOD_ICON_HEART },
+        { "SCRIPTHOOK VI RUNTIME", "Developer & Diagnostics", "Logs, live counters, script tools, unload", true, NOD_ICON_WRENCH }
     };
 
     for (auto& tab : g_tabs) {
@@ -1882,14 +2449,16 @@ void buildMenuTreeLocked() {
         for (auto& it : tab.items) {
             if (it.type == ItemType::Section) {
                 const char* title = it.label;
-                const char* sub = "Click or press Enter to open subfolder";
+                const char* sub = "";
                 uint32_t icon = tab.iconId;
+                bool adv = false;
                 for (const auto& m : kFolderMeta) {
-                    if (std::strcmp(m.secKey, it.label) == 0) { title = m.title; sub = m.sub; icon = m.icon; break; }
+                    if (std::strcmp(m.secKey, it.label) == 0) { title = m.title; sub = m.sub; icon = m.icon; adv = m.adv; break; }
                 }
                 folded.push_back(makeFld(title, sub, icon, {}));
                 curFolder = &folded.back();
                 curFolder->isNew = it.isNew;
+                curFolder->advanced = adv;
             } else if (curFolder) {
                 curFolder->children.push_back(std::move(it));
             } else {
@@ -1906,6 +2475,7 @@ void buildMenuTreeLocked() {
         else g_tabs.push_back(std::move(bmTab));
     }
 
+    organizeMenuTree();
     rebuildGlobalIndex();
     g_treeBuilt = true;
     selectFirstNonSection();
@@ -1914,19 +2484,70 @@ void buildMenuTreeLocked() {
 // ============================================================================
 // SEH CrashShield Wrappers for Bespoke Scene Studio DX12 UI
 // ============================================================================
-static bool sehRenderStudioOverlays(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime) {
+// Proxy draw API that counts pushClip/popClip, so if a fault interrupts the Studio UI mid-frame we can
+// pop the clip rects it left behind instead of handing the host renderer an unbalanced clip stack.
+static const NodDrawApi* g_clipRealApi = nullptr;
+static int               g_clipDepth = 0;
+static void countingPushClip(void* u, float x, float y, float w, float h) {
+    ++g_clipDepth;
+    g_clipRealApi->pushClip(u, x, y, w, h);
+}
+static void countingPopClip(void* u) {
+    if (g_clipDepth <= 0) return;   // never pop more than we pushed
+    --g_clipDepth;
+    g_clipRealApi->popClip(u);
+}
+static NodDrawApi makeClipCountingApi(const NodDrawApi* d) {
+    NodDrawApi p = *d;
+    g_clipRealApi = d;
+    g_clipDepth = 0;
+    p.pushClip = &countingPushClip;
+    p.popClip  = &countingPopClip;
+    return p;
+}
+static void rebalanceClips(const NodDrawApi* d) {
+    while (g_clipDepth > 0) { --g_clipDepth; d->popClip(d->user); }
+}
+
+static bool sehRenderStudioOverlaysRaw(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime,
+                                       unsigned long* outCode, uintptr_t* outAddr) {
     __try {
         studio::renderViewportOverlays(d, in, hud, dt, animTime);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        static bool s_logged = false;
-        if (!s_logged) {
-            s_logged = true;
+    } __except (*outCode = GetExceptionCode(),
+                *outAddr = reinterpret_cast<uintptr_t>((GetExceptionInformation())->ExceptionRecord->ExceptionAddress),
+                EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool sehRenderStudioOverlays(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime) {
+    shades::engine::scene_log::PhaseScope ph(shades::engine::scene_log::Role::Render, "ui.studioOverlays");
+    NodDrawApi proxy = makeClipCountingApi(d);
+    unsigned long code = 0; uintptr_t addr = 0;
+    const bool ok = sehRenderStudioOverlaysRaw(&proxy, in, hud, dt, animTime, &code, &addr);
+    rebalanceClips(d);
+    if (!ok) {
+        static int s_logged = 0;
+        if (s_logged++ < 3) {
             char b[128]{};
-            std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioOverlays",
-                static_cast<unsigned long>(GetExceptionCode()));
+            std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioOverlays", code);
             shviLog(b);
+            shades::engine::scene_log::reportCaughtFault("UI:StudioOverlays", code, addr);
         }
+    }
+    return ok;
+}
+
+static bool sehRenderStudioWorkspaceRaw(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime,
+                                        bool padConn, bool padX, bool padY, bool& outExit,
+                                        unsigned long* outCode, uintptr_t* outAddr) {
+    __try {
+        outExit = studio::renderStudioWorkspace(d, in, hud, dt, animTime, padConn, padX, padY);
+        return true;
+    } __except (*outCode = GetExceptionCode(),
+                *outAddr = reinterpret_cast<uintptr_t>((GetExceptionInformation())->ExceptionRecord->ExceptionAddress),
+                EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
@@ -1934,17 +2555,19 @@ static bool sehRenderStudioOverlays(const NodDrawApi* d, const NodInput* in, con
 static bool sehRenderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime,
                                      bool padConn, bool padX, bool padY, bool& outExit) {
     outExit = false;
-    __try {
-        outExit = studio::renderStudioWorkspace(d, in, hud, dt, animTime, padConn, padX, padY);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        char b[128]{};
-        std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioWorkspace — closing workspace safely",
-            static_cast<unsigned long>(GetExceptionCode()));
+    shades::engine::scene_log::PhaseScope ph(shades::engine::scene_log::Role::Render, "ui.studioWorkspace");
+    NodDrawApi proxy = makeClipCountingApi(d);
+    unsigned long code = 0; uintptr_t addr = 0;
+    const bool ok = sehRenderStudioWorkspaceRaw(&proxy, in, hud, dt, animTime, padConn, padX, padY, outExit, &code, &addr);
+    rebalanceClips(d);
+    if (!ok) {
+        char b[160]{};
+        std::snprintf(b, sizeof(b), "[ShadesMenu] CrashShield UI: caught exception 0x%08lX in StudioWorkspace — closing workspace safely", code);
         shviLog(b);
+        shades::engine::scene_log::reportCaughtFault("UI:StudioWorkspace", code, addr);
         outExit = true;
-        return false;
     }
+    return ok;
 }
 
 // ============================================================================
@@ -1984,6 +2607,32 @@ static void renderHudOverlays(const NodDrawApi* d, const NodInput* in, const The
                 d->fillRect(d->user, ex - tw * 0.5f, ey - bh * 0.5f - 17.0f * sc, tw, 15.0f * sc, col(th.bg, 0.78f), 3.0f);
                 drawTextCenter(d, ex, ey - bh * 0.5f - 15.0f * sc, 11.0f * sc, c, tag);
             }
+        }
+    }
+
+    // 1b. Map Pin beacons (projected on the script thread; kind = slot, hp = 1 for the selected pin)
+    if (!hud.rxPinBeacons.empty() && g_state.rxPinBeacons) {
+        for (const auto& e : hud.rxPinBeacons) {
+            if (!std::isfinite(e.sx) || !std::isfinite(e.sy) || !std::isfinite(e.dist)) continue;
+            const bool sel = (e.hp == 1);
+            const NodColor c = sel ? col(th.accent, 0.98f) : colRgb(0.96f, 0.96f, 0.98f, 0.90f);
+            const float px = e.sx * W, py = e.sy * H;
+            const float r = (sel ? 9.0f : 7.0f) * sc;
+            // Diamond marker with a short stem pointing at the spot
+            d->drawLine(d->user, px, py - r, px + r, py, 2.0f * sc, c);
+            d->drawLine(d->user, px + r, py, px, py + r, 2.0f * sc, c);
+            d->drawLine(d->user, px, py + r, px - r, py, 2.0f * sc, c);
+            d->drawLine(d->user, px - r, py, px, py - r, 2.0f * sc, c);
+            d->fillRect(d->user, px - 2.0f * sc, py - 2.0f * sc, 4.0f * sc, 4.0f * sc, c, 1.0f);
+            char tag[96];
+            if (e.dist >= 1000.0f) std::snprintf(tag, sizeof(tag), "%s  %.1f km", e.label, e.dist / 1000.0f);
+            else                   std::snprintf(tag, sizeof(tag), "%s  %.0f m", e.label, e.dist);
+            const float fs = 11.0f * sc;
+            const float tw = d->measureText(d->user, fs, tag) + 10.0f * sc;
+            const float ty = py - r - 19.0f * sc;
+            d->fillRect(d->user, px - tw * 0.5f, ty, tw, 15.0f * sc, col(th.bg, sel ? 0.88f : 0.72f), 3.0f);
+            if (sel) d->fillRect(d->user, px - tw * 0.5f, ty + 13.0f * sc, tw, 2.0f * sc, c, 1.0f);
+            drawTextCenter(d, px, ty + 2.0f * sc, fs, c, tag);
         }
     }
 
@@ -2041,7 +2690,9 @@ static void renderHudOverlays(const NodDrawApi* d, const NodInput* in, const The
         static std::vector<const char*> s_cachedActive;
         static float s_activeCacheTimer = 10.0f;
         s_activeCacheTimer += dt;
-        if (s_activeCacheTimer >= 0.35f || g_menuOpen.load()) {
+        // Walking the whole menu tree is the costly part: 10 Hz while the menu is open (toggles show up
+        // within a blink), ~3 Hz otherwise, instead of every frame.
+        if (s_activeCacheTimer >= (g_menuOpen.load() ? 0.10f : 0.35f)) {
             s_activeCacheTimer = 0.0f;
             s_cachedActive.clear();
             for (size_t i = 0; i < g_tabs.size(); ++i) {
@@ -2255,31 +2906,50 @@ static bool isBookmarksTab() {
            g_tabs[g_tabIdx].badge && std::strcmp(g_tabs[g_tabIdx].badge, "SAVED") == 0;
 }
 
+static bool rowIsSection(const DisplayRow& r);
+static MenuItem& advancedModeItem() {
+    static MenuItem m = makeTog("Advanced Mode", "Shows every option, including expert tuning tools. Turn off for a simpler menu.", &g_state.menuAdvancedMode);
+    return m;
+}
+
 static void buildDisplayRows() {
     g_viewRows.clear();
     if (!g_searchQuery.empty()) {
-        g_viewRows.push_back(DisplayRow{ nullptr, "GLOBAL SEARCH RESULTS", "", ActionId::None, nullptr, nullptr });
-        int added = 0;
-        for (const auto& idx : g_allIndexedItems) {
-            if (!idx.item) continue;
-            if (ciContains(idx.item->label, g_searchQuery) ||
-                ciContains(idx.item->desc, g_searchQuery) ||
-                ciContains(idx.path.c_str(), g_searchQuery))
-            {
-                g_viewRows.push_back(DisplayRow{ idx.item, nullptr, idx.path, ActionId::None, nullptr, nullptr });
-                if (++added >= 60) break;
+        g_viewRows.push_back(DisplayRow{ nullptr, "SEARCH RESULTS", "", ActionId::None, nullptr, nullptr });
+        // Hits are recomputed only when the query changes (this runs every frame under g_mutex).
+        static std::string s_lastQuery;
+        static std::vector<int> s_hits;
+        static size_t s_indexSize = 0;
+        if (s_lastQuery != g_searchQuery || s_indexSize != g_allIndexedItems.size()) {
+            s_lastQuery = g_searchQuery;
+            s_indexSize = g_allIndexedItems.size();
+            s_hits.clear();
+            std::string q = g_searchQuery;
+            for (char& c : q) c = (char)std::tolower((unsigned char)c);
+            for (int k = 0; k < (int)g_allIndexedItems.size() && s_hits.size() < 60; ++k) {
+                const auto& idx = g_allIndexedItems[k];
+                if (idx.item && !idx.item->mergedHidden && idx.hay.find(q) != std::string::npos) s_hits.push_back(k);
             }
+        }
+        for (int k : s_hits) {
+            const auto& idx = g_allIndexedItems[k];
+            g_viewRows.push_back(DisplayRow{ idx.item, nullptr, idx.path, ActionId::None, nullptr, nullptr });
         }
         return;
     }
 
     if (isBookmarksTab()) {
         g_viewRows.push_back(DisplayRow{ nullptr, "BOOKMARKED OPTIONS (STAR ANY OPTION WITH F2 OR CLICK STAR)", "", ActionId::None, nullptr, nullptr });
+        size_t bmShown = 0;
         for (const auto& bm : g_bookmarks) {
             std::string path;
             if (MenuItem* it = findIndexedItemByLabel(bm, &path)) {
                 g_viewRows.push_back(DisplayRow{ it, nullptr, path, ActionId::None, nullptr, nullptr });
+                ++bmShown;
             }
+        }
+        if (bmShown == 0) {   // empty state: tell the user how to fill this page
+            g_viewRows.push_back(DisplayRow{ nullptr, "NOTHING STARRED YET - HIGHLIGHT ANY OPTION AND PRESS F2", "", ActionId::None, nullptr, nullptr });
         }
         if (!g_recents.empty()) {
             g_viewRows.push_back(DisplayRow{ nullptr, "RECENTLY USED", "", ActionId::None, nullptr, nullptr });
@@ -2309,9 +2979,21 @@ static void buildDisplayRows() {
     }
 
     auto& items = currentItems();
-    g_viewRows.reserve(items.size());
+    g_viewRows.reserve(items.size() + 1);
+    int hidden = 0;
     for (auto& it : items) {
+        if (it.type != ItemType::Section && !itemVisible(it)) {
+            if (!it.mergedHidden) ++hidden;
+            continue;
+        }
+        // Drop a section header that ended up with nothing under it
+        if (it.type == ItemType::Section && !g_viewRows.empty() && rowIsSection(g_viewRows.back())) g_viewRows.pop_back();
         g_viewRows.push_back(DisplayRow{ &it, nullptr, "", ActionId::None, nullptr, nullptr });
+    }
+    if (!g_viewRows.empty() && rowIsSection(g_viewRows.back())) g_viewRows.pop_back();
+    // Simple mode: one row at the bottom that reveals the hidden expert options
+    if (hidden > 0 || (g_state.menuAdvancedMode && g_folderStack.empty())) {
+        g_viewRows.push_back(DisplayRow{ &advancedModeItem(), nullptr, "", ActionId::None, nullptr, nullptr });
     }
 }
 
@@ -2345,6 +3027,24 @@ static uint32_t pollBindCaptureKey(bool& outCancelled, bool& outCleared) {
 }
 
 } // anonymous namespace
+
+const char* labelForStateFlag(const bool* flag) {
+    if (flag) {
+        for (const auto& ix : g_allIndexedItems) {
+            if (ix.item && ix.item->type == ItemType::Toggle && ix.item->bPtr == flag) return ix.item->label;
+        }
+    }
+    return "a menu option";
+}
+
+const char* labelForAction(ActionId id) {
+    if (id != ActionId::None) {
+        for (const auto& ix : g_allIndexedItems) {
+            if (ix.item && ix.item->type == ItemType::Action && ix.item->action == id) return ix.item->label;
+        }
+    }
+    return "a menu action";
+}
 
 void initMenuTree() {
     std::lock_guard<std::mutex> lk(g_mutex);
@@ -2474,8 +3174,17 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     const float menuY = 14.0f + (g_state.menuPosY / 100.0f) * (maxMY - 14.0f);
 
     // Live Conflict Check
-    std::vector<std::string> activeConflicts;
+    static std::vector<const char*> activeConflicts;
     const int conflictCnt = collectActiveConflicts(activeConflicts);
+
+    // Simple / Advanced switch: persist it and keep the selection on a real row
+    {
+        static bool s_prevAdv = g_state.menuAdvancedMode;
+        if (s_prevAdv != g_state.menuAdvancedMode) {
+            s_prevAdv = g_state.menuAdvancedMode;
+            requestConfigSave();
+        }
+    }
 
     // Build unified display rows (Normal / Global Search / Bookmarks Tab)
     buildDisplayRows();
@@ -2554,7 +3263,9 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
                     *g_ddItem->iPtr = realIdx;
                     g_ddItem->pulse = 1.0f;
                     recordRecent(g_ddItem->label);
+                    MenuItem* linked = g_ddItem->linkedAct;
                     closeDropdown();
+                    if (linked) fireMenuAction(*linked);   // picking = applying
                 }
             }
         } else {
@@ -2614,8 +3325,8 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
                         if (f2Pressed && cur.type != ItemType::Folder && cur.type != ItemType::Info) {
                             toggleBookmark(cur.label);
                         }
-                        if (f3Pressed && (cur.type == ItemType::Toggle || cur.type == ItemType::Action)) {
-                            g_bindingItem = &cur;
+                        if (f3Pressed && (cur.type == ItemType::Toggle || cur.type == ItemType::Action || cur.linkedAct)) {
+                            g_bindingItem = cur.linkedAct ? cur.linkedAct : &cur;
                             syncBindCaptureKeys();
                         }
                         float mult = in->navFast ? 4.0f : 1.0f;
@@ -2691,8 +3402,14 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     if (!menuOpen || !in->mouseDown || modalOpen) g_dragSlider = nullptr;
 
     // Total active toggles across all tabs (used in sidebar dock & headers)
+    // One tree walk per tab per frame; the rail badges below reuse these counts.
+    static std::vector<int> s_tabActiveCnt;
+    s_tabActiveCnt.resize(g_tabs.size());
     int totalActiveMods = 0;
-    for (const auto& t : g_tabs) totalActiveMods += countActiveInList(t.items);
+    for (size_t ti = 0; ti < g_tabs.size(); ++ti) {
+        s_tabActiveCnt[ti] = countActiveInList(g_tabs[ti].items);
+        totalActiveMods += s_tabActiveCnt[ti];
+    }
 
     // ---- LAYOUT A: EXECUTIVE SIDEBAR RAIL ----
     if (isRail) {
@@ -2701,20 +3418,9 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         d->fillRect(d->user, menuX + 1.0f, menuY + barH, railW, menuH - barH - 1.0f, col(th.sidebar, railAlpha), std::max(0.0f, r - 1.0f));
         d->drawLine(d->user, menuX + railW, menuY + barH, menuX + railW, menuY + menuH - 2.0f, 1.0f, col(th.border, 0.55f));
 
-        // GTA VI Vice Brand Header: Heavy Outlined SHADES + Sunset VI Monogram + Version Pill
-        float glowP = 0.72f + std::sin(g_time * 3.0f) * 0.28f;
-        d->fillRect(d->user, menuX + 12.0f * sc, menuY + 12.0f * sc, 4.0f * sc, 15.0f * sc, colRgb(255/255.f, 45/255.f, 149/255.f, glowP), 2.0f);
-        d->fillRect(d->user, menuX + 12.0f * sc, menuY + 27.0f * sc, 4.0f * sc, 14.0f * sc, colRgb(92/255.f, 225/255.f, 230/255.f, glowP), 2.0f);
-        drawGtaOutlinedText(d, menuX + 22.0f * sc, menuY + 10.0f * sc, 17.5f * sc, col(th.text, 1.0f), g_openAnim, "SHADES");
-        float shW = d->measureText(d->user, 17.5f * sc, "SHADES");
-        drawGtaOutlinedText(d, menuX + 25.0f * sc + shW, menuY + 10.0f * sc, 17.5f * sc, colRgb(255/255.f, 122/255.f, 47/255.f, 1.0f), g_openAnim, "VI");
-        // Glowing version badge pill
-        float vPillW = std::max(60.0f * sc, d->measureText(d->user, 8.5f * sc, kShadesVersion) + 12.0f * sc);
-        float vPillX = menuX + 22.0f * sc;
-        float vPillY = menuY + 31.0f * sc;
-        d->fillRect(d->user, vPillX, vPillY, vPillW, 14.0f * sc, col(th.accent, 0.28f), 4.0f * sc);
-        d->strokeRect(d->user, vPillX, vPillY, vPillW, 14.0f * sc, col(th.accent2, 0.78f), 1.0f, 4.0f * sc);
-        drawTextCenter(d, vPillX + vPillW * 0.5f, vPillY + 2.5f * sc, 8.5f * sc, col(th.accent2, 1.0f), kShadesVersion);
+        // Brand header: Shades VI logo (Contentfolder/UI/shadeslogo.png) + small version tag
+        drawShadesLogo(d, menuX + 9.0f * sc, menuY + 6.0f * sc, 42.0f * sc, g_openAnim);
+        drawTextRight(d, menuX + railW - 7.0f * sc, menuY + 38.0f * sc, 7.6f * sc, col(th.accent2, 0.9f * g_openAnim), kShadesVersion);
 
         if (g_state.bannerStyleIdx == 1) {
             float sy = menuY + 10.0f * sc + std::fmod(g_time * 26.0f, 36.0f * sc);
@@ -2770,7 +3476,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             d->drawIcon(d->user, makeIcon(t.iconId), menuX + 17.0f * sc, ty + (navH - 13.5f * sc) * 0.5f, 13.5f * sc, ic);
             drawTextFit(d, menuX + 36.0f * sc, ty + (navH - 12.0f * sc) * 0.5f, railW - 76.0f * sc, 11.6f * sc, tc, t.shortLabel);
 
-            int actCnt = countActiveInList(t.items);
+            int actCnt = (i < (int)s_tabActiveCnt.size()) ? s_tabActiveCnt[i] : 0;
             if (isBmTab) {
                 char bmCnt[16];
                 std::snprintf(bmCnt, sizeof(bmCnt), "%zu", g_bookmarks.size());
@@ -2814,8 +3520,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     }
     // ---- LAYOUT B: TOP TABS ----
     else if (isTop) {
-        d->fillRect(d->user, menuX + 14.0f * sc, menuY + 11.0f * sc, 4.0f * sc, 16.0f * sc, col(th.accent, 1.0f), 2.0f);
-        d->drawText(d->user, menuX + 24.0f * sc, menuY + 10.0f * sc, 15.0f * sc, col(th.text, 1.0f), "SHADES");
+        drawShadesLogo(d, menuX + 12.0f * sc, menuY + 5.0f * sc, 30.0f * sc, g_openAnim);
         float vPillW = std::max(58.0f * sc, d->measureText(d->user, 8.5f * sc, kShadesVersion) + 12.0f * sc);
         d->fillRect(d->user, menuX + 92.0f * sc, menuY + 12.0f * sc, vPillW, 14.0f * sc, col(th.accent, 0.22f), 4.0f);
         d->strokeRect(d->user, menuX + 92.0f * sc, menuY + 12.0f * sc, vPillW, 14.0f * sc, col(th.accent2, 0.65f), 1.0f, 4.0f);
@@ -2865,7 +3570,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     // ---- LAYOUT C: COMPACT TRAINER ----
     else {
         d->fillRect(d->user, menuX + 1.0f, menuY + barH, menuW - 2.0f, 44.0f * sc, col(th.sidebar, std::min(1.0f, a + 0.05f)), std::max(0.0f, r - 1.0f));
-        d->drawText(d->user, menuX + 14.0f * sc, menuY + 9.0f * sc, 15.0f * sc, col(th.text, 1.0f), "SHADES");
+        drawShadesLogo(d, menuX + 12.0f * sc, menuY + 5.0f * sc, 22.0f * sc, g_openAnim);
         float vPillW = std::max(54.0f * sc, d->measureText(d->user, 8.2f * sc, kShadesVersion) + 10.0f * sc);
         d->fillRect(d->user, menuX + 82.0f * sc, menuY + 11.0f * sc, vPillW, 13.5f * sc, col(th.accent, 0.22f), 4.0f);
         drawTextCenter(d, menuX + 82.0f * sc + vPillW * 0.5f, menuY + 13.2f * sc, 8.2f * sc, col(th.accent2, 1.0f), kShadesVersion);
@@ -2997,9 +3702,10 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         const float ribH = 22.0f * sc;
         d->fillRect(d->user, contentX + 12.0f * sc, listTop, contentW - 24.0f * sc, ribH, colRgb(245/255.f, 158/255.f, 11/255.f, 0.14f), 5.0f * sc);
         d->strokeRect(d->user, contentX + 12.0f * sc, listTop, contentW - 24.0f * sc, ribH, colRgb(251/255.f, 191/255.f, 36/255.f, 0.55f), 1.0f, 5.0f * sc);
-        std::string cMsg = "Conflict: " + activeConflicts[0];
-        if (conflictCnt > 1) cMsg += " (+" + std::to_string(conflictCnt - 1) + " more)";
-        drawTextFit(d, contentX + 20.0f * sc, listTop + 5.0f * sc, contentW - 96.0f * sc, 9.6f * sc, colRgb(254/255.f, 243/255.f, 199/255.f, 0.98f), cMsg.c_str());
+        char cMsg[128];
+        if (conflictCnt > 1) std::snprintf(cMsg, sizeof(cMsg), "Conflict: %s (+%d more)", activeConflicts[0], conflictCnt - 1);
+        else                 std::snprintf(cMsg, sizeof(cMsg), "Conflict: %s", activeConflicts[0]);
+        drawTextFit(d, contentX + 20.0f * sc, listTop + 5.0f * sc, contentW - 96.0f * sc, 9.6f * sc, colRgb(254/255.f, 243/255.f, 199/255.f, 0.98f), cMsg);
         drawTextRight(d, contentX + contentW - 20.0f * sc, listTop + 5.0f * sc, 9.2f * sc, colRgb(251/255.f, 191/255.f, 36/255.f, 1.0f), "Click FIX");
         if (clicked && mx >= contentX + 12.0f * sc && mx <= contentX + contentW - 12.0f * sc && my >= listTop && my <= listTop + ribH) {
             g_pendingActions.push_back(ActionId::ResolveConflictsNow);
@@ -3053,6 +3759,11 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     float selTgtY = (g_selIdx >= 0 && g_selIdx < (int)yOff.size()) ? yOff[g_selIdx] : 0.0f;
     float selH = (g_selIdx >= 0 && g_selIdx < (int)g_viewRows.size()) ? calcRowH(g_viewRows[g_selIdx]) : rowH;
     g_animSelY = spring ? (g_animSelY + (selTgtY - g_animSelY) * std::min(1.0f, dt * 20.0f)) : selTgtY;
+    // The bar's height glides too, so moving between a folder card and a regular row morphs smoothly.
+    static float s_animSelH = 0.0f;
+    if (!spring || s_animSelH <= 0.0f || !std::isfinite(s_animSelH)) s_animSelH = selH;
+    else s_animSelH += (selH - s_animSelH) * std::min(1.0f, dt * 20.0f);
+    selH = s_animSelH;
 
     const float ca = g_contentAlpha * g_openAnim;
     const float ox = g_slideX;
@@ -3060,10 +3771,13 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     d->pushClip(d->user, contentX + 4.0f, listTop, contentW - 8.0f, listH);
 
     if (!g_searchQuery.empty() && g_viewRows.size() <= 1) {
-        std::string emptyMsg = "No options match \"" + g_searchQuery + "\"";
-        drawTextCenter(d, contentX + contentW * 0.5f, listTop + listH * 0.38f, 13.0f * sc, col(th.text, 0.90f * ca), emptyMsg.c_str());
+        char emptyMsg[96];
+        std::snprintf(emptyMsg, sizeof(emptyMsg), "No options match \"%.48s\"", g_searchQuery.c_str());
+        drawTextCenter(d, contentX + contentW * 0.5f, listTop + listH * 0.38f, 13.0f * sc, col(th.text, 0.90f * ca), emptyMsg);
         drawTextCenter(d, contentX + contentW * 0.5f, listTop + listH * 0.38f + 22.0f * sc, 10.5f * sc, col(th.muted, 0.85f * ca),
-            "Try searching: god, horse, muscle, spawn, teleport, weather, money");
+            "Try a shorter word, e.g. god, pin, spawn, teleport, weather, money");
+        drawTextCenter(d, contentX + contentW * 0.5f, listTop + listH * 0.38f + 40.0f * sc, 10.0f * sc, col(th.muted, 0.70f * ca),
+            "Backspace edits  |  Esc clears the search");
     } else if (g_viewRows.empty()) {
         drawTextCenter(d, contentX + contentW * 0.5f, listTop + listH * 0.42f, 13.0f * sc, col(th.muted, 0.90f * ca),
             "No options in this category.");
@@ -3216,7 +3930,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             drawTextRight(d, rightX - 3.0f * sc + it.animChev, ry + (ih - 14.0f * sc) * 0.5f, 14.0f * sc,
                 darkOnWhite ? gtaInk : col(itemNew ? kNewTextRgb : (selected ? th.accent2 : th.text), 0.92f * ca), ">");
 
-            char cTxt[16]; std::snprintf(cTxt, sizeof(cTxt), "%zu", it.children.size());
+            char cTxt[16]; std::snprintf(cTxt, sizeof(cTxt), "%d", visibleChildCount(it));
             float cw = std::max(24.0f * sc, d->measureText(d->user, 10.0f * sc, cTxt) + 12.0f * sc);
             float pillCurX = rightX - cw - 16.0f * sc;
             if (!gtaStyle) {
@@ -3247,9 +3961,10 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
 
         // ---- REGULAR ITEM (with inline Bookmark Star + Keybind Chip + Clip-free drawTextFit!) ----
         const bool canStar = (it.type != ItemType::Info);
-        const bool canBind = (it.type == ItemType::Toggle || it.type == ItemType::Action);
+        MenuItem* bindTarget = it.linkedAct ? it.linkedAct : &it;   // a linked dropdown binds its Apply action
+        const bool canBind = (it.type == ItemType::Toggle || it.type == ItemType::Action || it.linkedAct != nullptr);
         const bool starred = canStar && isBookmarked(it.label);
-        const uint32_t boundVk = canBind ? getKeybindVk(it.label) : 0;
+        const uint32_t boundVk = canBind ? getKeybindVk(bindTarget->label) : 0;
 
         bool starConsumedClick = false;
         bool bindConsumedClick = false;
@@ -3284,7 +3999,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         float ctrlReserve = 140.0f * sc;
         if (it.type == ItemType::Toggle)      ctrlReserve = 50.0f * sc;
         else if (it.type == ItemType::Action) ctrlReserve = std::max(64.0f * sc, d->measureText(d->user, 10.2f * sc, it.btnText) + 28.0f * sc);
-        else if (it.type == ItemType::Cycler) ctrlReserve = 192.0f * sc;
+        else if (it.type == ItemType::Cycler) ctrlReserve = it.linkedAct ? 252.0f * sc : 192.0f * sc;
         else if (it.type == ItemType::Info)   ctrlReserve = 195.0f * sc;
 
         float bindExtraReserve = 0.0f;
@@ -3305,7 +4020,7 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
 
             if (clicked && kHov) {
                 g_selIdx = i;
-                g_bindingItem = &it;
+                g_bindingItem = bindTarget;
                 syncBindCaptureKeys();
                 bindConsumedClick = true;
             }
@@ -3391,23 +4106,43 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             }
         } else if (it.type == ItemType::Cycler && it.iPtr) {
             const int cnt = cyclerCount(it);
+            // Linked "Apply" button (the old separate Apply row), drawn right of the value
+            float cRight = rightX;
+            bool linkBtnClicked = false;
+            if (it.linkedAct) {
+                const char* bt = it.linkedAct->btnText ? it.linkedAct->btnText : "Go";
+                const float abw = std::max(44.0f * sc, d->measureText(d->user, 10.2f * sc, bt) + 16.0f * sc);
+                const float abh = 20.0f * sc, abx = rightX - abw, aby = ry + (ih - abh) * 0.5f;
+                const bool abHov = hov && mx >= abx && mx <= abx + abw;
+                if (gtaStyle) {
+                    d->fillRect(d->user, abx, aby, abw, abh, darkOnWhite ? colRgb(24/255.f, 12/255.f, 36/255.f, (abHov ? 0.24f : 0.14f) * ca) : colRgb(1.0f, 1.0f, 1.0f, (abHov ? 0.20f : 0.10f) * ca), 2.0f);
+                    d->strokeRect(d->user, abx, aby, abw, abh, darkOnWhite ? colRgb(24/255.f, 12/255.f, 36/255.f, 0.72f * ca) : colRgb(1.0f, 1.0f, 1.0f, 0.42f * ca), 1.0f, 2.0f);
+                    drawTextCenter(d, abx + abw * 0.5f, aby + 4.0f * sc, 10.2f * sc, darkOnWhite ? gtaInk : colRgb(1.0f, 1.0f, 1.0f, 0.94f * ca), bt);
+                } else {
+                    d->fillRect(d->user, abx, aby, abw, abh, (selected || abHov) ? col(th.accent, 0.32f * ca) : col(th.surface, 0.90f * ca), 5.0f * sc);
+                    d->strokeRect(d->user, abx, aby, abw, abh, (selected || abHov) ? col(th.accent2, 0.90f * ca) : col(th.border, 0.65f * ca), 1.0f, 5.0f * sc);
+                    drawTextCenter(d, abx + abw * 0.5f, aby + 4.0f * sc, 10.2f * sc, (selected || abHov) ? col(th.text, ca) : col(th.muted, ca), bt);
+                }
+                cRight = abx - 8.0f * sc;
+                if (rowClick && abHov) { g_selIdx = i; fireMenuAction(*it.linkedAct); linkBtnClicked = true; }
+            }
             int idx = (cnt > 0) ? std::clamp(*it.iPtr, 0, cnt - 1) : 0;
             if (cnt > 0) *it.iPtr = idx;
             const char* curLbl = cyclerLabel(it, idx);
             const bool isThisDd = (g_ddItem == &it);
-            float cw = 200.0f * sc, ch = 22.0f * sc, cx = rightX - cw, cy = ry + (ih - ch) * 0.5f;
+            float cw = 200.0f * sc, ch = 22.0f * sc, cx = cRight - cw, cy = ry + (ih - ch) * 0.5f;
             if (gtaStyle) {
                 // Exact GTA VI Settings Cycler: "Value   2 / 4   <  >" with zero dark box!
                 char cntBuf[24]; std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", idx + 1, std::max(1, cnt));
                 NodColor vCol = darkOnWhite ? gtaInk : colRgb(1.0f, 1.0f, 1.0f, 0.94f * ca);
                 NodColor cCol = darkOnWhite ? gtaInkMuted : colRgb(1.0f, 1.0f, 1.0f, 0.68f * ca);
-                drawTextRight(d, rightX - 2.0f * sc,  cy + 4.0f * sc, 11.2f * sc, vCol, ">");
-                drawTextRight(d, rightX - 18.0f * sc, cy + 4.0f * sc, 11.2f * sc, vCol, "<");
-                drawTextRight(d, rightX - 32.0f * sc, cy + 4.5f * sc, 10.0f * sc, cCol, cntBuf);
+                drawTextRight(d, cRight - 2.0f * sc,  cy + 4.0f * sc, 11.2f * sc, vCol, ">");
+                drawTextRight(d, cRight - 18.0f * sc, cy + 4.0f * sc, 11.2f * sc, vCol, "<");
+                drawTextRight(d, cRight - 32.0f * sc, cy + 4.5f * sc, 10.0f * sc, cCol, cntBuf);
                 float cntW = d->measureText(d->user, 10.0f * sc, cntBuf);
                 float lblMax = std::max(44.0f * sc, cw - cntW - 42.0f * sc);
                 float lblW = std::min(lblMax, d->measureText(d->user, 11.0f * sc, curLbl));
-                drawTextFit(d, rightX - 38.0f * sc - cntW - lblW, cy + 4.2f * sc, lblMax, 11.0f * sc, vCol, curLbl);
+                drawTextFit(d, cRight - 38.0f * sc - cntW - lblW, cy + 4.2f * sc, lblMax, 11.0f * sc, vCol, curLbl);
             } else {
                 d->fillRect(d->user, cx, cy, cw, ch, col(isThisDd ? th.surfaceHi : th.surface, 0.94f * ca), 5.0f * sc);
                 d->strokeRect(d->user, cx, cy, cw, ch, (isThisDd || selected) ? col(itemNew ? kNewAccentRgb : th.accent, 0.88f * ca) : col(th.border, 0.52f * ca), 1.0f, 5.0f * sc);
@@ -3420,13 +4155,13 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             if (selected && ddKeyboardOpenReq && cnt > 0) {
                 openDropdown(&it, cx, cy, cw, ch);
             }
-            if (rowClick && cnt > 0) {
+            if (rowClick && cnt > 0 && !linkBtnClicked) {
                 g_selIdx = i; it.pulse = 1.0f;
                 recordRecent(it.label);
                 if (gtaStyle) {
-                    if (mx >= rightX - 28.0f * sc && mx <= rightX - 13.0f * sc) {
+                    if (mx >= cRight - 28.0f * sc && mx <= cRight - 13.0f * sc) {
                         *it.iPtr = (idx - 1 + cnt) % cnt;
-                    } else if (mx >= rightX - 13.0f * sc && mx <= rightX + 4.0f * sc) {
+                    } else if (mx >= cRight - 13.0f * sc && mx <= cRight + 4.0f * sc) {
                         *it.iPtr = (idx + 1) % cnt;
                     } else {
                         openDropdown(&it, cx, cy, cw, ch);
@@ -3499,17 +4234,47 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     const char* descTxt = "Highlight any option to inspect controls. Press F2 to bookmark, F3 to bind a hotkey, or / to search.";
     if (g_selIdx >= 0 && g_selIdx < (int)g_viewRows.size()) {
         const DisplayRow& selR = g_viewRows[g_selIdx];
-        if (selR.item && selR.item->desc && selR.item->desc[0]) descTxt = selR.item->desc;
+        const char* plain = (selR.item && !g_state.menuAdvancedMode) ? selR.item->simpleDesc : nullptr;
+        if (plain && plain[0]) descTxt = plain;
+        else if (selR.item && selR.item->desc && selR.item->desc[0]) descTxt = selR.item->desc;
         else if (selR.quickDesc && selR.quickDesc[0]) descTxt = selR.quickDesc;
     }
     drawTextFit(d, contentX + 14.0f * sc, footY + 7.5f * sc, contentW - 28.0f * sc, 10.8f * sc, gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.90f) : col(th.muted, 0.96f), descTxt);
     char cntFoot[24];
     std::snprintf(cntFoot, sizeof(cntFoot), "%d / %zu", std::max(1, g_selIdx + 1), std::max<size_t>(1, g_viewRows.size()));
     d->drawText(d->user, contentX + 14.0f * sc, footY + 25.0f * sc, 9.8f * sc, gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.88f) : col(th.muted, 0.92f), cntFoot);
-    drawTextRight(d, contentX + contentW - 14.0f * sc, footY + 25.0f * sc, 9.5f * sc, gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.92f) : col(th.accent2, 0.86f),
-        g_hud.controllerConnected
-            ? "SELECT (A)   BACK (B)   TABS (LB/RB)   MENU (RB+LEFT)"
-            : "STAR (F2)   BIND (F3)   SEARCH (/)   PANIC (CTRL+BKSP)");
+    const bool padUi = g_hud.controllerConnected;
+    const char* footRightHint = padUi
+        ? "SELECT (A)   BACK (B)   TABS (LB/RB)   MENU (RB+LEFT)"
+        : "STAR (F2)   BIND (F3)   SEARCH (/)   PANIC (CTRL+BKSP)";
+    drawTextRight(d, contentX + contentW - 14.0f * sc, footY + 25.0f * sc, 9.5f * sc, gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.92f) : col(th.accent2, 0.86f), footRightHint);
+    // Context hint for the highlighted row ("what does pressing a key do here?"), between counter and key legend
+    if (g_selIdx >= 0 && g_selIdx < (int)g_viewRows.size()) {
+        const DisplayRow& hr = g_viewRows[g_selIdx];
+        const char* ctxHint = nullptr;
+        if (hr.item) {
+            switch (hr.item->type) {
+                case ItemType::Toggle:      ctxHint = padUi ? "A: TURN ON / OFF" : "ENTER: TURN ON / OFF"; break;
+                case ItemType::SliderFloat:
+                case ItemType::SliderInt:   ctxHint = padUi ? "D-PAD LEFT / RIGHT: ADJUST" : "LEFT / RIGHT: ADJUST"; break;
+                case ItemType::Cycler:      ctxHint = padUi ? "D-PAD: CHANGE   A: FULL LIST" : "LEFT / RIGHT: CHANGE   ENTER: FULL LIST"; break;
+                case ItemType::Action:      ctxHint = padUi ? "A: RUN" : "ENTER: RUN"; break;
+                case ItemType::Folder:      ctxHint = padUi ? "A: OPEN" : "ENTER: OPEN"; break;
+                case ItemType::Info:        ctxHint = "LIVE READOUT"; break;
+                default: break;
+            }
+        } else if (hr.quickAction != ActionId::None) {
+            ctxHint = padUi ? "A: RUN" : "ENTER: RUN";
+        }
+        if (ctxHint) {
+            const float hx = contentX + 14.0f * sc + d->measureText(d->user, 9.8f * sc, cntFoot) + 14.0f * sc;
+            const float hMaxW = (contentX + contentW - 14.0f * sc - d->measureText(d->user, 9.5f * sc, footRightHint) - 14.0f * sc) - hx;
+            if (hMaxW > 48.0f * sc) {
+                drawTextFit(d, hx, footY + 25.0f * sc, hMaxW, 9.5f * sc,
+                    gtaStyle ? colRgb(1.0f, 1.0f, 1.0f, 0.62f) : col(th.muted, 0.80f), ctxHint);
+            }
+        }
+    }
 
     // ---- Universal Searchable Floating Dropdown Overlay (Clip-Free!) ----
     if (g_ddItem && g_ddItem->iPtr && cyclerCount(*g_ddItem) > 0) {
@@ -3636,7 +4401,9 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         // Click outside closes dropdown cleanly
         const bool insideDd = hasPtr && mx >= ddX && mx <= ddX + ddW && my >= ddY && my <= ddY + ddFullH;
         if (clickedOption || (rawClicked && !g_ddJustOpened && !insideDd)) {
+            MenuItem* linked = clickedOption ? g_ddItem->linkedAct : nullptr;
             closeDropdown();
+            if (linked) fireMenuAction(*linked);   // picking = applying
         }
     }
 

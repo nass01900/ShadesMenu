@@ -1,4 +1,5 @@
 #include "engine/sig_scan.h"
+#include "engine/scene_log.h"
 #include "scripthook_vi.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,13 +18,19 @@ namespace shades::engine {
 
 namespace {
 
-static bool sehCopy(void* dst, const void* src, size_t len) {
+static bool sehCopyRaw(void* dst, const void* src, size_t len) {
     __try {
         std::memcpy(dst, src, len);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Faults inside a deliberate probe are expected: tell the scene crash logger to ignore them.
+static bool sehCopy(void* dst, const void* src, size_t len) {
+    scene_log::ProbeScope probe;
+    return sehCopyRaw(dst, src, len);
 }
 
 static bool equalsIgnoreCaseN(const char* a, const char* b, size_t maxLen) {

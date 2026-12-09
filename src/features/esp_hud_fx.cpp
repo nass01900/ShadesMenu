@@ -1,4 +1,5 @@
 #include "features/esp_hud_fx.h"
+#include "engine/feature_guard.h"
 #include "data/entity_tables.h"
 #include "data/shades_data.h"
 #include "data/world_presets.h"
@@ -51,11 +52,11 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
                       const ShviGuid* objBuf, int objN)
 {
     // OOTB Game Blip Sprite HUD + OOTB Sprite ESP Mode (via TXD::kTxdBlip + GRAPHICS::DRAW_SPRITE_UV)
-    if (s.showLiveBlipSprite || (s.espDrawModeIdx >= 1 && (s.espPeds || s.espVehicles || s.espItems || s.espWildlife))) {
+    if (FG_SCOPE(s.showLiveBlipSprite); s.showLiveBlipSprite || (s.espDrawModeIdx >= 1 && (s.espPeds || s.espVehicles || s.espItems || s.espWildlife))) {
         if (!N::TXD::HAS_STREAMED_TXD_LOADED(N::TXD::kTxdBlip)) N::TXD::REQUEST_STREAMED_TXD(N::TXD::kTxdBlip, true);
         else {
             N::GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER(4);
-            if (s.showLiveBlipSprite) {
+            if (FG_SCOPE(s.showLiveBlipSprite); s.showLiveBlipSprite) {
                 N::GRAPHICS::DRAW_SPRITE_UV(N::TXD::kTxdBlip, N::TXD::kBlipWantedStar, 0.965f, 0.045f, 0.024f, 0.042f, 0.0f, 122, 186, 164, 235);
             }
         }
@@ -120,7 +121,7 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
     snap.inVehicle = inVeh;
     float hRad = inVeh ? N::ENTITY::GET_ENTITY_HEADING(moveEnt) : pHeadNow;
     snap.headingDeg = std::fmod(hRad * (180.0f / kPi) + 360.0f, 360.0f);
-    if (s.showMiniHud || menuOpenNow) {
+    if (FG_SCOPE(s.showMiniHud); s.showMiniHud || menuOpenNow) {
         snap.speedMps = N::ENTITY::GET_ENTITY_SPEED(moveEnt);
         if (inVeh) {
             snap.vehEngHp = std::clamp(N::VEHICLE::GET_VEHICLE_ENGINE_HEALTH(veh) * 100.0f, 0.0f, 100.0f);
@@ -135,7 +136,7 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
     }
 
     // Aimed Entity Inspector
-    if (s.showAimInspector) {
+    if (FG_SCOPE(s.showAimInspector); s.showAimInspector) {
         Entity aimed{};
         if (N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && N::ENTITY::DOES_ENTITY_EXIST(aimed)) {
             snap.hasAimedEntity = true;
@@ -151,7 +152,7 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
     }
 
     // Proximity Keypad Check (within 25m)
-    if (s.keypadProximityHud) {
+    if (FG_SCOPE(s.keypadProximityHud); s.keypadProximityHud) {
         float bestD = 25.0f;
         for (const auto& kp : data::kKeypads) {
             float d = vLen(vSub({ kp.x, kp.y, kp.z, 0 }, pPos));
@@ -164,7 +165,7 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
     }
 
     // Tactical Radar Dots
-    if (s.showTacticalRadar) {
+    if (FG_SCOPE(s.showTacticalRadar); s.showTacticalRadar) {
         float ch = std::cos(hRad), sh = std::sin(hRad);
         auto addDot = [&](Vec3 ep, int kind) {
             float dx = ep.x - pPos.x, dy = ep.y - pPos.y;
@@ -185,10 +186,10 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
     }
 
     // DX12 ESP Projection + OOTB Sprite ESP
-    if (s.espPeds || s.espVehicles || s.espItems || s.espWildlife) {
+    if (FG_SCOPE(s.espPeds); s.espPeds || s.espVehicles || s.espItems || s.espWildlife) {
         float vp[16]{};
         if (shviGetRenderViewProj(vp)) {
-            if (s.espPeds || s.espWildlife) {
+            if (FG_SCOPE(s.espPeds); s.espPeds || s.espWildlife) {
                 for (int i = 0; i < pedN && snap.espItems.size() < 64; ++i) {
                     Ped p(pedBuf[i]);
                     if (p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p)) continue;
@@ -219,7 +220,7 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
                     }
                 }
             }
-            if (s.espVehicles) {
+            if (FG_SCOPE(s.espVehicles); s.espVehicles) {
                 for (int i = 0; i < vehN && snap.espItems.size() < 96; ++i) {
                     Vehicle v(vehBuf[i]);
                     if (v == veh || !N::ENTITY::DOES_ENTITY_EXIST(v)) continue;
@@ -238,12 +239,12 @@ void buildHudSnapshot(const ShadesState& s, HudSnapshot& snap,
                     }
                 }
             }
-            if (s.espItems) {
+            if (FG_SCOPE(s.espItems); s.espItems) {
                 for (int i = 0; i < objN && snap.espItems.size() < 120; ++i) {
                     Object o(objBuf[i]);
                     if (!N::ENTITY::DOES_ENTITY_EXIST(o) || N::ENTITY::IS_ENTITY_FULLY_LOOTED(o)) continue;
                     const char* nm = data::lookupLootByModel(N::ENTITY::GET_ENTITY_MODEL(o));
-                    if (s.espNamedLootOnly && !nm) continue;
+                    if (FG_SCOPE(s.espNamedLootOnly); s.espNamedLootOnly && !nm) continue;
                     Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(o, false);
                     float d = vLen(vSub(ep, pPos));
                     if (d > std::min(80.0f, s.espMaxDist)) continue;

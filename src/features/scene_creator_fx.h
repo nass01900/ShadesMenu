@@ -20,6 +20,10 @@ const std::vector<const char*>& placeKindLabels();
 const std::vector<const char*>& actorFactionLabels();
 const std::vector<const char*>& actorRoleLabels();
 const std::vector<const char*>& camBookmarkLabels();
+const std::vector<std::string>& envPresetLabels();
+// Scene FX volumes (BETA): preset lists for fxType 1 = Point Light, 2 = Fog Volume
+int fxPresetCount(int fxType);
+const char* fxPresetLabel(int fxType, int idx);
 
 // Initializes default dropdown entries and scans ShadesScenes\ directory
 void initDefaults();

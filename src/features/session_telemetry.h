@@ -23,4 +23,7 @@ bool handleAction(ActionId act, const ShadesState& s, shvi::Ped playerPed,
 // Flushes and closes ShadesSession.log cleanly on unload.
 void shutdown();
 
+// True while a game script thread with this name hash is alive (safe engine read; ~0.05 ms).
+bool isScriptRunning(uint32_t scriptHash);
+
 } // namespace shades::features::telemetry

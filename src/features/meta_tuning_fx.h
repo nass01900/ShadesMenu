@@ -31,6 +31,7 @@ void applyAtmosphereHashes(uint32_t weatherHash, uint32_t tcHash, float tcStreng
 uint32_t currentWeatherHash();
 uint32_t currentTimecycleHash();
 float    currentTimecycleStrength();
+void     clearAtmosphereTimecycle();
 bool     getSelectedInterior(int idx, std::string& outName, shvi::Vec3& outPos);
 bool     getSelectedObject(int groupIdx, int objIdx, uint32_t& outHash, std::string& outName);
 bool     getSelectedScenario(int idx, uint32_t& outHash, std::string& outName);

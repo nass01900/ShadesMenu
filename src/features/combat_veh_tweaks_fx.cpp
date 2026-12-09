@@ -1,4 +1,5 @@
 #include "features/combat_veh_tweaks_fx.h"
+#include "engine/feature_guard.h"
 #include "engine/math_utils.h"
 #include "engine/sig_scan.h"
 #include "engine/gamepad.h"
@@ -241,12 +242,12 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
 
     // ---- B. Ray-Tracing Graphics Toggles ----
     probeRtFlags();
-    if (s.gfxDisableRtRefl != g_rt.reflOffApplied) {
+    if (FG_SCOPE(s.gfxDisableRtRefl); s.gfxDisableRtRefl != g_rt.reflOffApplied) {
         syncRtToggle(s.gfxDisableRtRefl, g_rt.rtReflFlagAddr, g_rt.reflSaved, g_rt.reflOrig, g_rt.reflOffApplied);
     }
 
     static bool s_prevHideHud = false;
-    if (s.gfxHideHud) {
+    if (FG_SCOPE(s.gfxHideHud); s.gfxHideHud) {
         N::HUD::_SET_SHOW_INFO_CARD(0, false);
         N::HUD::ENABLE_MOVIE_SUBTITLES(false);
         N::HUD::_UILOG_CLEAR_CACHED_OBJECTIVE();
@@ -260,7 +261,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         if (shviIsNativeAvailable(0xA6294919E56FF02AULL)) shvi::invoke<void>(0xA6294919E56FF02AULL, true);
         s_prevHideHud = false;
     }
-    if (s.gfxThermalVision != g_prevThermal) {
+    if (FG_SCOPE(s.gfxThermalVision); s.gfxThermalVision != g_prevThermal) {
         if (shviIsNativeAvailable(0x7E08924259E08CE0ULL)) {
             shvi::invoke<void>(0x7E08924259E08CE0ULL, s.gfxThermalVision);
         } else {
@@ -271,7 +272,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
 
     // ---- C. Advanced Weapons: One-Hit Kill, Non-Lethal, Triggerbot, Hitmarkers ----
     static bool s_prevWpnDmgMod = false;
-    if (s.wpnOneHitKill || s.wpnNonLethal) {
+    if (FG_SCOPE(s.wpnOneHitKill); s.wpnOneHitKill || s.wpnNonLethal) {
         Hash curWpn = 0;
         if (N::WEAPON::GET_CURRENT_PED_WEAPON(playerPed, &curWpn) && curWpn != 0) {
             N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(playerPed, curWpn, s.wpnOneHitKill ? 10.0f : 0.05f);
@@ -286,11 +287,11 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     }
 
     if (g_triggerCooldown > 0) --g_triggerCooldown;
-    if (s.wpnTriggerbot || s.wpnOneHitKill || s.wpnNonLethal || s.wpnHitmarkers) {
+    if (FG_SCOPE(s.wpnTriggerbot); s.wpnTriggerbot || s.wpnOneHitKill || s.wpnNonLethal || s.wpnHitmarkers) {
         Entity aimed{};
         bool hasAimed = N::PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, &aimed) && aimed.valid() && N::ENTITY::DOES_ENTITY_EXIST(aimed);
 
-        if (s.wpnTriggerbot && hasAimed && g_triggerCooldown == 0 && aimed != playerPed && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
+        if (FG_SCOPE(s.wpnTriggerbot); s.wpnTriggerbot && hasAimed && g_triggerCooldown == 0 && aimed != playerPed && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
             if (N::ENTITY::GET_ENTITY_HEALTH(aimed) > 0) {
                 N::PAD::SET_CONTROL_VALUE_NEXT_FRAME(0, 0x07CE1E61u, 1.0f); // INPUT_ATTACK
                 g_triggerCooldown = 3;
@@ -298,12 +299,12 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
 
         if (hasAimed && aimed != playerPed && N::PED::IS_PED_SHOOTING(playerPed)) {
-            if (s.wpnOneHitKill && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
+            if (FG_SCOPE(s.wpnOneHitKill); s.wpnOneHitKill && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
                 N::ENTITY::SET_ENTITY_HEALTH(aimed, 0);
-            } else if (s.wpnNonLethal && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
+            } else if (FG_SCOPE(s.wpnNonLethal); s.wpnNonLethal && N::ENTITY::IS_ENTITY_A_PED(aimed)) {
                 N::PED::SET_PED_TO_RAGDOLL(aimed, 4000, 6000);
             }
-            if (s.wpnHitmarkers) g_hitmarkerTicks = 10;
+            if (FG_SCOPE(s.wpnHitmarkers); s.wpnHitmarkers) g_hitmarkerTicks = 10;
         }
     }
     if (g_hitmarkerTicks > 0) --g_hitmarkerTicks;
@@ -314,7 +315,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     const bool allowPadFlight = pad.connected && !g_menuOpen.load();
 
     if (veh.valid() && N::ENTITY::DOES_ENTITY_EXIST(veh)) {
-        if (s.vehFlyMode) {
+        if (FG_SCOPE(s.vehFlyMode); s.vehFlyMode) {
             N::ENTITY::SET_ENTITY_HAS_GRAVITY(veh, false);
             Vec3 fwd = camForward();
             Vec3 right{ fwd.y, -fwd.x, 0.0f };
@@ -363,7 +364,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
 
     // ---- E. True FreeCam (World Focus Flight — KB + Full XInput Controller) ----
     // Yields cleanly to Studio FreeCam if Scene Creator Studio Camera is active.
-    if (s.freeCamEnabled && !s.sceneStudioCam) {
+    if (FG_SCOPE(s.freeCamEnabled); s.freeCamEnabled && !s.sceneStudioCam) {
         if (!g_prevFreeCam) {
             g_freeCamPos = N::CAMERA::GET_GAMEPLAY_CAM_COORD();
             if (g_freeCamPos.x == 0.0f && g_freeCamPos.y == 0.0f) g_freeCamPos = Vec3{ pPos.x, pPos.y, pPos.z + 2.0f };

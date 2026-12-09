@@ -1,4 +1,5 @@
 #include "features/meta_tuning_fx.h"
+#include "engine/feature_guard.h"
 #include "features/spawner_fx.h"
 #include "data/shades_data.h"
 #include "engine/math_utils.h"
@@ -6,6 +7,7 @@
 #include "engine/rage_engine.h"
 #include "engine/world_pools.h"
 #include "natives.h"
+#include "engine/native_firewall.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -448,6 +450,12 @@ void applyAtmosphereHashes(uint32_t weatherHash, uint32_t tcHash, float tcStreng
 uint32_t currentWeatherHash()      { return g_activeWeatherHash; }
 uint32_t currentTimecycleHash()    { return g_activeTcHash; }
 float    currentTimecycleStrength(){ return g_activeTcStrength; }
+void clearAtmosphereTimecycle() {
+    N::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
+    g_activeTcHash = 0u;
+    g_activeTcStrength = 1.0f;
+    g_activeTcName = "None";
+}
 
 bool getSelectedInterior(int idx, std::string& outName, Vec3& outPos) {
     if (!SD::isWorldReady() || SD::interiors().empty()) return false;
@@ -533,14 +541,14 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
     // 2. Live Weapon Ballistics Studio tick
     Hash curWepHash = 0u;
     N::WEAPON::GET_CURRENT_PED_WEAPON(player, &curWepHash);
-    if (s.metaWepLiveEnabled) {
+    if (FG_SCOPE(s.metaWepLiveEnabled); s.metaWepLiveEnabled) {
         if (curWepHash != 0u && std::fabs(s.metaWepDamageMult - 1.0f) > 0.02f) {
             N::WEAPON::SET_PED_WEAPON_DAMAGE_MODIFIER(player, curWepHash, s.metaWepDamageMult);
         }
         if (std::fabs(s.metaWepSpreadFloor - 1.0f) > 0.02f) {
             N::PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER(0, s.metaWepSpreadFloor);
         }
-        if (s.metaWepNoRecoil) {
+        if (FG_SCOPE(s.metaWepNoRecoil); s.metaWepNoRecoil) {
             N::CAMERA::STOP_GAMEPLAY_CAM_SHAKING(true);
         }
 
@@ -894,8 +902,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
             uint32_t h = 0;
             std::string nm;
             if (!getSelectedScenario(s.metaScenarioIdx, h, nm)) { pushToast("Scenarios pack loading..."); return true; }
-            N::PED::CLEAR_PED_TASKS_IMMEDIATELY(player);
-            N::PED::TASK_START_SCENARIO_IN_PLACE(player, h, -1, true);
+            FW::CLEAR_PED_TASKS_IMMEDIATELY(player);
+            FW::TASK_START_SCENARIO_IN_PLACE(player, h, -1, true);
             pushToast("Scenario: " + nm);
             return true;
         }

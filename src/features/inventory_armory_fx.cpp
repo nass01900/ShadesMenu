@@ -1,4 +1,5 @@
 #include "features/inventory_armory_fx.h"
+#include "engine/feature_guard.h"
 #include "data/catalog_loader.h"
 #include "data/shades_data.h"
 #include "data/gta6_tables.h"
@@ -245,7 +246,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player) {
     }
 
     // Never Degrade Weapon continuous/edge apply
-    if (s.v2WeaponNeverDegrade || g_prevNeverDegrade) {
+    if (FG_SCOPE(s.v2WeaponNeverDegrade); s.v2WeaponNeverDegrade || g_prevNeverDegrade) {
         R::wepSetNeverDegrade(ShviGuid{ player.lo, player.hi }, s.v2WeaponNeverDegrade);
         g_prevNeverDegrade = s.v2WeaponNeverDegrade;
     }
@@ -402,8 +403,8 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             R::setRelationshipFrozen(false);
             R::setRelationshipTier(std::clamp(s.v2RelTier, 0, 3));
             R::setRelationshipScore(std::clamp(s.v2RelScore, -100, 100));
-            if (s.v2RelFrosty) R::setRelationshipFrosty(true);
-            if (s.v2RelFrozen) R::setRelationshipFrozen(true);
+            if (FG_SCOPE(s.v2RelFrosty); s.v2RelFrosty) R::setRelationshipFrosty(true);
+            if (FG_SCOPE(s.v2RelFrozen); s.v2RelFrozen) R::setRelationshipFrozen(true);
             g_pollCounter = 60;
             pushToast("Applied Relationship Bond Score & Tier!");
             return true;
